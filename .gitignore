@@ -1,0 +1,6 @@
+.safety-denylist
+__pycache__/
+*.pyc
+config.json
+.env
+state/
