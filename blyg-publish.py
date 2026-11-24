@@ -199,7 +199,7 @@ def sync(st, only=None):
                 if s not in (200, 201):
                     say(st, "Draft create failed for block %d (%s): %s" % (b, s, str(item)[:300]))
                     continue
-                rec.update(id=item["id"], hash=h, revision=item.get("revision"))
+                rec.update(id=item["id"], hash=h, revision=item.get("revision"), studio_hash=shash(item.get("contentMd", md)))
                 save(st)
                 L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s"}' % (BID, item["id"]))
                 note_block(b, "Draft (Hermes, %s): Studio draft %s, %s, %d chars. Tick 'publish' or reply /publish in "
@@ -210,12 +210,17 @@ def sync(st, only=None):
                     say(st, "Block %d changed after it was published (%s). I don't revise published posts on my own "
                             "(a revision needs a change note): reply here with what to do." % (b, rec["published"]))
                     rec["changed_notice"] = h
+            elif rec.get("hash") != h and rec.get("lossy"):
+                if rec.get("changed_notice") != h:   # pulled text with quotes/#tags: pushing would drop them
+                    say(st, "Block %d (%s) came from Studio and has quotes or #tags that Logseq can't hold, so I "
+                            "won't push your Logseq edit over it. Edit it in Studio (that syncs back here)." % (b, rec["id"]))
+                    rec["changed_notice"] = h
             elif rec.get("hash") != h:
                 s, item = call("GET", "/items/%s" % rec["id"])
                 if s == 200 and item.get("status") == "draft" and not DRY:
                     s2, r = call("PATCH", "/items/%s" % rec["id"], {"contentMd": md, "expectedRevision": item["revision"]})
                     if s2 == 200:
-                        rec.update(hash=h, revision=r.get("revision"))
+                        rec.update(hash=h, revision=r.get("revision"), studio_hash=shash(r.get("contentMd", md)))
                         print("updated draft", rec["id"], "from block", b)
                     else:
                         say(st, "Draft update failed for block %d (%s): %s" % (b, s2, str(r)[:300]))
@@ -226,6 +231,203 @@ def sync(st, only=None):
         except RuntimeError as e:
             if str(e) != "frozen":
                 print("block %d: %s" % (b, e), file=sys.stderr)
+        save(st)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# PULL (Studio -> Logseq, 2026-11-24): posts written in Studio (or edited there) come back into the graph.
+# - A Studio item with no state record becomes a #BlygPost block on the journal day it was created (ET): first
+#   paragraph = the block, one child per further paragraph, blyg-id set, plus an #AI-GENERATED 'From Studio'
+#   child (reply-to / quoted sources). The fast lane then ingests it like any journal note (links, objects).
+# - Blyg transclusions (![[id | label]]) and #words would become Logseq pages/tags, so they are rewritten to plain
+#   text + URL; such records are marked `lossy` and Logseq edits are never pushed back over them.
+# - Studio text changed (studio_hash) and the Logseq copy untouched since the last sync -> Logseq is rewritten.
+#   Both changed -> one conflict notice in Blyg drafts, nothing written.
+# - Published in Studio -> blyg-url + publish ticked + 'Published' note on the block.
+def shash(md):
+    return hashlib.sha256((md or "").encode()).hexdigest()[:16]
+
+
+def studio_items():
+    out, cur = [], None
+    for _ in range(20):
+        s, r = call("GET", "/items?limit=100" + ("&cursor=" + urllib.parse.quote(cur) if cur else ""))
+        if s != 200:
+            raise RuntimeError("GET /items %s %s" % (s, str(r)[:200]))
+        out += r.get("items", [])
+        cur = (r.get("page") or {}).get("nextCursor")
+        if not cur:
+            break
+    return out
+
+
+def sources(item):
+    """id -> (url, author) for transcluded / stubbed items, from stubOf and the public item JSON."""
+    m = {}
+    so = item.get("stubOf") or {}
+    if so.get("id"):
+        m[so["id"]] = (so.get("origin", "").rstrip("/") + "/t/%s/" % so["id"], None)
+    if item.get("status") == "public":
+        try:
+            req = urllib.request.Request("%s/items/%s.json" % (SITE, item["id"]), headers={"User-Agent": "hermes-blyg/1.0"})
+            pj = json.loads(urllib.request.urlopen(req, timeout=20).read())
+            for t in pj.get("transclusions") or []:
+                c = t.get("cited") or {}
+                m[t["id"]] = (c.get("url") or t.get("origin", "").rstrip("/") + "/t/%s/" % t["id"], c.get("author"))
+            c = (pj.get("stub_of") or {}).get("cited") or {}
+            if so.get("id") and c.get("url"):
+                m[so["id"]] = (c["url"], c.get("author"))
+        except Exception:
+            pass
+    return m
+
+
+TRANS = re.compile(r"!?\[\[\s*([0-9a-z]{20,32})\s*(?:\|\s*([^\]]*?))?\s*\]\]")
+
+
+def to_logseq(md, srcs):
+    lossy = False
+
+    def rep(mt):
+        url_, au = srcs.get(mt.group(1), (None, None))
+        lab = (mt.group(2) or "").strip()
+        bits = ["Quoted from", au or "", ("'%s'" % lab) if lab else "", url_ or "(blyg item %s)" % mt.group(1)]
+        return " ".join(b for b in bits if b)
+    t = TRANS.sub(rep, md)
+    t2 = re.sub(r"(^|\s)#(?=\w)", "\\1#\u200b", t.replace("[[", "[\u200b[").replace("((", "(\u200b("))
+    lossy = t2 != md
+    paras = [p.strip() for p in re.split(r"\n\s*\n", t2) if p.strip()]
+    return paras, lossy
+
+
+def et_date(iso):
+    d = datetime.datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    return d.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).date()
+
+
+def by_blyg_id(bid):
+    return q('[:find ?b . :in $ ?v :where [?b :%s ?x] [?x :block/title ?v]]' % BID, json.dumps([bid]))
+
+
+def source_note(item, srcs):
+    so = item.get("stubOf") or {}
+    bits = ["From Studio (Hermes, %s): %s %s, %s." % (today(), item.get("status"), item.get("kind"), item["id"])]
+    if so.get("id"):
+        u, a = srcs.get(so["id"], (so.get("origin"), None))
+        bits.append("Stub (reply) to %s%s." % (u, " by " + a if a else ""))
+    others = [v for k, v in srcs.items() if k != so.get("id")]
+    if others:
+        bits.append("Quotes: " + "; ".join("%s%s" % (u, " (%s)" % a if a else "") for u, a in others) + ".")
+    bits.append("Edits in Studio sync here; edits here sync back to drafts only%s." % (
+        "" if not item.get("_lossy") else " when the text has no quotes/#tags (this one has, so they don't)"))
+    return " ".join(bits)
+
+
+def write_children(b, paras):
+    for p in paras:
+        L("upsert", "block", "--target-id", str(b), "--pos", "last-child", "--content", p)
+
+
+def pull_new(st, item):
+    srcs = sources(item)
+    paras, lossy = to_logseq(item.get("contentMd", ""), srcs)
+    if not paras:
+        return
+    item["_lossy"] = lossy
+    d = et_date(item["created"])
+    jt = q('[:find ?t . :in $ ?d :where [?p :block/journal-day ?d] [?p :block/title ?t]]',
+           "[%d]" % (d.year * 10000 + d.month * 100 + d.day))
+    if DRY:
+        print("would pull", item["id"], item["status"], "->", jt, paras[0][:60], "(lossy)" if lossy else "")
+        return
+    if not jt:
+        print("no journal page for", d, file=sys.stderr)
+        return
+    L("upsert", "block", "--target-page", jt, "--content", paras[0], "--update-tags", "[%d]" % TAG,
+      "--update-properties", '{:%s "%s"}' % (BID, item["id"]))
+    b = by_blyg_id(item["id"])
+    if not b:   # rare bare-block create: find it on the page by title and re-apply
+        rows = q('[:find ?b ?t :in $ ?d :where [?p :block/journal-day ?d] [?b :block/page ?p] [?b :block/parent ?p] [?b :block/title ?t]]',
+                 "[%d]" % (d.year * 10000 + d.month * 100 + d.day)) or []
+        cand = [r[0] for r in rows if r[1].strip() == paras[0].strip()]
+        if not cand:
+            raise RuntimeError("pulled block for %s not found" % item["id"])
+        b = max(cand)
+        L("upsert", "block", "--id", str(b), "--update-tags", "[%d]" % TAG, "--update-properties", '{:%s "%s"}' % (BID, item["id"]))
+    rec = st["posts"].setdefault(str(b), {})
+    rec.update(id=item["id"], origin="studio", lossy=lossy, revision=item.get("revision"),
+               studio_hash=shash(item.get("contentMd")))
+    save(st)
+    write_children(b, paras[1:])
+    note_block(b, source_note(item, srcs))
+    if item.get("status") == "public":
+        rec["published"] = url(item)
+        L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
+    rec["hash"] = shash(content(b, title_of(b))[0])
+    save(st)
+    say(st, "Pulled from Studio into Logseq (journal %s, block %d): %s '%s'%s" % (
+        jt, b, item.get("status"), paras[0][:60], " " + rec["published"] if rec.get("published") else ""))
+
+
+def title_of(b):
+    return q('[:find ?t . :in $ ?b :where [?b :block/title ?t]]', "[%d]" % b) or ""
+
+
+def pull_update(st, b, rec, item):
+    sh = shash(item.get("contentMd"))
+    if item.get("status") == "public" and not rec.get("published"):
+        rec["published"] = url(item)
+        if not DRY:
+            L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
+            note_block(b, "Published (Hermes, %s, seen in Studio): %s (version %s)" % (today(), rec["published"], item.get("version")))
+            say(st, "Published in Studio: %s (Logseq block %d updated)" % (rec["published"], b))
+    if not rec.get("studio_hash"):
+        rec["studio_hash"] = sh          # baseline for records made before the pull existed
+        return
+    if rec["studio_hash"] == sh:
+        return
+    md, _ = content(b, title_of(b))
+    if shash(md) != rec.get("hash"):
+        if rec.get("conflict") != sh:
+            say(st, "Conflict on block %d (%s): changed in both Studio and Logseq. Nothing synced; tell me which "
+                    "side wins." % (b, rec["id"]))
+            rec["conflict"] = sh
+        return
+    srcs = sources(item)
+    paras, lossy = to_logseq(item.get("contentMd", ""), srcs)
+    if DRY:
+        print("would rewrite block", b, "from Studio", item["id"])
+        return
+    kids = q('[:find [?c ...] :in $ ?p ?ai :where [?c :block/parent ?p] (not [?c :logseq.property/created-from-property _]) '
+             '(not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
+    for c in kids:
+        L("remove", "block", "--id", str(c))
+    L("upsert", "block", "--id", str(b), "--content", paras[0] if paras else "")
+    write_children(b, paras[1:])
+    rec.update(studio_hash=sh, lossy=lossy or rec.get("origin") == "studio" and rec.get("lossy", False),
+               revision=item.get("revision"))
+    rec["hash"] = shash(content(b, title_of(b))[0])
+    rec.pop("conflict", None)
+    say(st, "Studio edit synced into Logseq block %d (%s)." % (b, rec["id"]))
+
+
+def pull(st):
+    byid = {rec.get("id"): int(b) for b, rec in st["posts"].items() if rec.get("id")}
+    ignore = set(st.get("pull_ignore", []))
+    for item in studio_items():
+        if item.get("status") not in ("draft", "public") or item["id"] in ignore:
+            continue
+        try:
+            b = byid.get(item["id"])
+            if b and title_of(b):
+                pull_update(st, b, st["posts"][str(b)], item)
+            else:
+                if b:   # block deleted in Logseq: forget the stale record, re-pull
+                    st["posts"].pop(str(b), None)
+                pull_new(st, item)
+        except RuntimeError as e:
+            if str(e) != "frozen":
+                print("pull %s: %s" % (item.get("id"), e), file=sys.stderr)
         save(st)
 
 
@@ -243,6 +445,9 @@ def main():
     cmd = ARGS[0] if ARGS else "sync"
     if cmd == "sync":
         sync(st)
+        pull(st)
+    elif cmd == "pull":
+        pull(st)
     elif cmd == "publish" and len(ARGS) > 1:
         b = find_block(st, ARGS[1])
         if not b:   # a Studio draft made elsewhere (e.g. the GTA VI notes): publish it directly
