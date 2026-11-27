@@ -1,0 +1,22 @@
+{
+  "site": "https://example.com/blyg",
+  "graph": "my-graph",
+  "tags": {
+    "post": 12345,
+    "ai_generated": 678
+  },
+  "properties": {
+    "ack": "user.property/hermes-ack-XXXXXXXX",
+    "publish": "user.property/publish-XXXXXXXX",
+    "blyg_id": "user.property/blyg-id-XXXXXXXX",
+    "blyg_url": "user.property/blyg-url-XXXXXXXX"
+  },
+  "logseq_cmd": "logseq",
+  "logseq_ssh_host": null,
+  "utc_offset_hours": -5,
+  "env_file": "~/.env",
+  "state": "~/.local/state/logseq-blyg/state.json",
+  "telegram": {
+    "chat_id": ""
+  }
+}

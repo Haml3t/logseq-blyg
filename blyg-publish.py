@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish to the blyg without opening Studio (task 57478, guide §34). No LLM. Runs on hermesbot.
+"""logseq-blyg: two-way sync between a Logseq DB graph and a Blygger Studio blyg. WIP. No LLM.
 
 Logseq side: a block tagged #BlygPost becomes a Studio DRAFT (title = first paragraph, each direct child = one
 more paragraph; Hermes's own #AI-GENERATED children are skipped). While it is a draft, edits in Logseq update the
@@ -15,32 +15,37 @@ Usage: blyg-publish.py [sync]            (cron, every 5 min; prints nothing when
        blyg-publish.py publish <blyg-id|block-id>
        blyg-publish.py capture <text>     (new #BlygPost on today's journal + draft + preview)
        blyg-publish.py --dry-run          (show what sync would do)
-State: ~/.hermes/state/blyg-publish.json"""
+Config: config.json next to this script (or $BLYG_CONFIG); see config.example.json.
+State: config "state" (default ~/.local/state/logseq-blyg/state.json)"""
 import datetime, hashlib, json, os, re, shlex, subprocess, sys, time, urllib.parse, urllib.request
 
-sys.path.insert(0, os.path.expanduser("~/work/blyg"))
-from blyg_api import call  # noqa: E402
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from blyg_api import call, CFG  # noqa: E402
 
-G = "hlidskjalf"
+G = CFG["graph"]
 DRY = "--dry-run" in sys.argv
 ARGS = [a for a in sys.argv[1:] if a != "--dry-run"]
-STATE = os.path.expanduser("~/.hermes/state/blyg-publish.json")
-TAG = 57547                      # #BlygPost
-AI = 324                         # #AI-GENERATED
-ACK = "user.property/hermes-ack-ezspkesm"
-PUB = "user.property/publish-ZyjfUS_O"
-BID = "user.property/blyg-id-zrvZYFH2"
-BURL = "user.property/blyg-url-fc4WlXlQ"
-CHAT = os.environ.get("BLYG_TG_CHAT", "")   # Telegram chat for previews
-SITE = "https://powerfantasy.xyz/blyg"
+STATE = os.path.expanduser(CFG.get("state", "~/.local/state/logseq-blyg/state.json"))
+TAG = CFG["tags"]["post"]            # db id of the #BlygPost tag
+AI = CFG["tags"]["ai_generated"]     # db id of the #AI-GENERATED tag (agent notes, never sent)
+P = CFG["properties"]                # user.property/<name>-<suffix> idents in your graph
+ACK, PUB, BID, BURL = P["ack"], P["publish"], P["blyg_id"], P["blyg_url"]
+CHAT = str(CFG.get("telegram", {}).get("chat_id", ""))   # empty = no Telegram, print only
+SITE = CFG["site"].rstrip("/")
+TZ = datetime.timezone(datetime.timedelta(hours=CFG.get("utc_offset_hours", 0)))
+LSQ = CFG.get("logseq_cmd", "logseq")                  # e.g. "lsq" or "logseq"
+LSQ_SSH = CFG.get("logseq_ssh_host")                   # run the CLI over ssh on this host, or locally if unset
+UA = CFG.get("user_agent", "logseq-blyg/0.1 (+https://github.com/Haml3t/logseq-blyg)")
 FRAGMENT_CAP = 1000
 
 
 def L(*a):
-    cmd = "HL_JOB=blyg-publish ~/bin/lsq " + " ".join(shlex.quote(x) for x in a) + " --graph %s -o json" % G
+    cmd = "HL_JOB=blyg-publish %s " % LSQ + " ".join(shlex.quote(x) for x in a) + " --graph %s -o json" % shlex.quote(G)
     d = {}
     for i in range(3):
-        r = subprocess.run(["ssh", "logseq", cmd], capture_output=True, text=True, timeout=300)
+        argv = ["ssh", LSQ_SSH, cmd] if LSQ_SSH else ["bash", "-c", cmd]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=300)
         try:
             d = json.loads(r.stdout or r.stderr)
         except Exception:
@@ -59,8 +64,14 @@ def q(s, i=None):
 
 
 def tok():
-    return next((l.split("=", 1)[1].strip().strip('"') for l in open(os.path.expanduser("~/.hermes/.env"))
-                 if l.startswith("TELEGRAM_BOT_TOKEN=")), None)
+    t = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if t:
+        return t
+    envf = os.path.expanduser(CFG.get("env_file", "~/.env"))
+    try:
+        return next((l.split("=", 1)[1].strip().strip('"') for l in open(envf) if l.startswith("TELEGRAM_BOT_TOKEN=")), None)
+    except OSError:
+        return None
 
 
 def tg(method, **p):
@@ -100,7 +111,7 @@ def topic(st):
 
 def say(st, text):
     print(text)
-    if DRY:
+    if DRY or not CHAT:
         return
     t = topic(st)
     tg("sendMessage", message_thread_id=t, text=text, disable_web_page_preview="true")
@@ -140,14 +151,14 @@ def note_block(b, text):
 
 
 def today():
-    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-5))).date()
+    return datetime.datetime.now(TZ).date()
 
 
 def preview(st, b, item, md):
     first = md.strip().split("\n")[0][:60]
     say(st, "Draft %s, %d chars. Feed title: '%s'\nblyg-id %s (Logseq block %d)\nReply /publish to post it, or tick "
             "'publish' on the block. Edits to the Logseq block update the draft until it's published.\n"
-            "(for Hermes: on /publish run ~/.hermes/scripts/blyg-publish.py publish %s)"
+            "(for the agent: on /publish run blyg-publish.py publish %s)"
         % (item.get("kind", "?"), len(md), first, item["id"], b, item["id"]))
 
 
@@ -269,7 +280,7 @@ def sources(item):
         m[so["id"]] = (so.get("origin", "").rstrip("/") + "/t/%s/" % so["id"], None)
     if item.get("status") == "public":
         try:
-            req = urllib.request.Request("%s/items/%s.json" % (SITE, item["id"]), headers={"User-Agent": "hermes-blyg/1.0"})
+            req = urllib.request.Request("%s/items/%s.json" % (SITE, item["id"]), headers={"User-Agent": UA})
             pj = json.loads(urllib.request.urlopen(req, timeout=20).read())
             for t in pj.get("transclusions") or []:
                 c = t.get("cited") or {}
@@ -302,7 +313,7 @@ def to_logseq(md, srcs):
 
 def et_date(iso):
     d = datetime.datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
-    return d.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).date()
+    return d.astimezone(TZ).date()
 
 
 def by_blyg_id(bid):
@@ -450,7 +461,7 @@ def main():
         pull(st)
     elif cmd == "publish" and len(ARGS) > 1:
         b = find_block(st, ARGS[1])
-        if not b:   # a Studio draft made elsewhere (e.g. the GTA VI notes): publish it directly
+        if not b:   # a Studio draft made elsewhere: publish it directly
             s, item = call("GET", "/items/%s" % ARGS[1])
             if s != 200:
                 sys.exit("unknown blyg-id/block: %s (%s)" % (ARGS[1], s))
