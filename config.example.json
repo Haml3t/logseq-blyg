@@ -38,5 +38,14 @@
   "embed_cmd": null,
   "living_settle_s": 600,
   "review_every_s": 1800,
-  "agent_name": "the agent"
+  "agent_name": "the agent",
+  "series_hubs": {},
+  "_series_hubs_example": {
+    "<hub block id>": {
+      "headings": {
+        "Module": ""
+      },
+      "transclude": true
+    }
+  }
 }

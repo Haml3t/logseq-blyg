@@ -5,9 +5,17 @@ Logseq side: a block tagged #BlygPost becomes a Studio DRAFT. Rendering (v2, 202
 - root title = first paragraph; each direct child = one more paragraph (`## X` children are headings, as is a
   child with the `heading` property); the children of a direct child render under it as a nested markdown list.
   The agent's own #AI-GENERATED blocks and property-value blocks are skipped at every level.
-- an EMBED of another #BlygPost (or a [[ref]] to one) becomes a blyg link `[[<blyg-id> | <post title>]]` once
-  that post is public; until then its title is plain text and the link is 'pending' (it turns into a link, and
-  the referrer is republished, when the target goes public).
+- a [[ref]] / ((ref)) to another #BlygPost becomes a blyg link `[[<blyg-id> | <post title>]]` once that post is
+  public; until then its title is plain text and the link is 'pending' (it turns into a link, and the referrer is
+  republished, when the target goes public).
+- a native EMBED ({{embed ((uuid))}}) of another #BlygPost becomes a TRANSCLUSION `![[<blyg-id> | <post title>]]`
+  on its own paragraph (inside a list it ends the list there; the list resumes after it) once that post is public.
+  Until then it renders exactly like a pending link (plain title, same place); the referrer is republished
+  ('Quoted: <title>') when the target goes public. Studio resolves quotes in threads only and pins the target's
+  version at the referrer's publish; a quoted post that itself quotes others shows them nested.
+  Embeds of non-post blocks go through the link review gate, as refs do. A state record with
+  `legacy_embeds: true` keeps rendering its embeds as links (escape hatch for a public post whose text must not
+  change; no record needed it at the switch, since the only post embeds were the hub's, migrated to ref blocks).
 - a [[ref]] / ((ref)) / #[[tag]] to anything that is NOT a #BlygPost holds the whole post (LINK REVIEW GATE):
   one #Question per (post, target) under the inbox block + one Telegram message. Answer with a reply block under
   the question containing `placeholder`, `text` or `remove`, or `blyg-publish.py link <post> <target> <choice>`.
@@ -28,9 +36,11 @@ After publish, per-post `publish-mode` (choice manual (default) | staged | livin
   <id> [--note '...']`) or tick the block's `publish-changes` checkbox (uses the proposed note).
 - living: once the Logseq text has been stable for 10 min -> PATCH + publish with a deterministic note:
   'Added: <new linked posts>' / 'Edited: <section headings touched>' / 'Updated'.
-Series: a #BlygPost with `series` = hub block and `post-kind` (Dev log | Module) is, once public, embedded under the
-hub's matching heading (config series_headings), added to the series hopper (config series_hoppers), and the
-'Coming soon.' child of that heading is removed. A living hub then republishes itself ('Added: <title>').
+Series: a #BlygPost with `series` = hub block and `post-kind` (Dev log | Module) is, once public, added under the
+hub's matching heading (config series_headings) as a REF block `[[uuid]]` (= a link), added to the series hopper
+(config series_hoppers), and the 'Coming soon.' child of that heading is removed. A living hub then republishes
+itself ('Added: <title>'). Per hub, config series_hubs {"<hub>": {"headings": {"Module": ""}, "transclude": true}}
+overrides the heading per kind ("" = directly under the hub block) and adds a native EMBED instead (= transclusion).
 Structured posts (links/embeds/nesting): a Studio edit that only changes words inside paragraphs/list items that map
 1:1 to plain Logseq leaf blocks is applied to those blocks; anything else (links, embeds, list structure, block count,
 the title) gets one notice instead. Both sides edited -> one conflict notice, nothing written.
@@ -79,6 +89,7 @@ BSRC = P.get("blyg_src")             # hidden text property: original Studio mar
 QCFG = CFG.get("questions", {})      # {"parent": block id, "tags": [tag ids]}
 SERIES_HEADINGS = CFG.get("series_headings", {"Dev log": "Dev logs", "Module": "Module docs"})
 SERIES_HOPPERS = {str(k): v for k, v in CFG.get("series_hoppers", {}).items()}
+SERIES_HUBS = {str(k): v for k, v in CFG.get("series_hubs", {}).items()}   # per hub: {"headings": {kind: h}, "transclude"}
 EMBED_CMD = CFG.get("embed_cmd")     # e.g. "python3 ~/bin/hl_embed.py" (args: graph parent linked)
 CHAT = str(CFG.get("telegram", {}).get("chat_id", ""))   # empty = no Telegram, print only
 SITE = CFG["site"].rstrip("/")
@@ -306,12 +317,13 @@ class Ctx:
     tag_ids: inline #tags to drop (the post tag itself)."""
 
     def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=(), keep_md=(),
-                 quotes=None):
+                 quotes=None, legacy_embeds=()):
         self.posts, self.status = posts or {}, status or {}
         self.ents, self.titles = ents or {}, titles or {}
         self.decisions, self.tag_ids = decisions or {}, set(tag_ids)
         self.keep_md = set(keep_md)     # posts whose item-page markdown links stay markdown (literal_md_links)
         self.quotes = quotes or {}      # {post: {shash(src): shash(text shown at pull)}} (state posts[].quotes)
+        self.legacy_embeds = set(legacy_embeds)   # posts (state `legacy_embeds`) whose embeds still render as links
 
 
 class Render:
@@ -336,6 +348,25 @@ def _post_link(r, target, ctx, canon_parts, body_parts):
         body_parts.append(label(p["title"]))
         if target not in r.pending:
             r.pending.append(target)
+
+
+def _post_quote(r, target, ctx, canon_parts, body_parts):
+    """A native embed of a post: transclusion `![[id | label]]` once public; until then the same plain title a
+    pending link shows. -> True when it rendered as a live transclusion."""
+    p = ctx.posts[target]
+    bid = p.get("bid")
+    canon_parts.append("[[quote:%d]]" % target)
+    if target not in r.links:
+        r.links.append(target)
+    if bid and ctx.status.get(bid) == "public":
+        body_parts.append("![[%s | %s]]" % (bid, label(p["title"])))
+        if target not in r.live:
+            r.live.append(target)
+        return True
+    body_parts.append(label(p["title"]))
+    if target not in r.pending:
+        r.pending.append(target)
+    return False
 
 
 def _target(r, post, target, title, ctx, canon_parts, body_parts):
@@ -400,9 +431,13 @@ def _quote(r, post, n, title, c, ctx):
 
 
 def _node_text(r, post, n, ctx):
+    """-> (canon, body); body of a live transclusion starts with '![['."""
     if n.get("link"):
         canon, body = [], []
-        _target(r, post, n["link"], ctx.titles.get(n["link"], ""), ctx, canon, body)
+        if n["link"] in ctx.posts and post not in ctx.legacy_embeds:
+            _post_quote(r, n["link"], ctx, canon, body)
+        else:
+            _target(r, post, n["link"], ctx.titles.get(n["link"], ""), ctx, canon, body)
         return "".join(canon), "".join(body)
     c, b = conv(r, post, n.get("title") or "", ctx)
     if n.get("src"):
@@ -425,9 +460,27 @@ def _list(r, post, kids, ctx, depth, cout, bout):
         ind = "  " * depth
         if c:
             cout.append(ind + "- " + c.replace("\n", "\n" + ind + "  "))
-        if b:
+        if b and k.get("link") in ctx.posts and post not in ctx.legacy_embeds and b.startswith("![["):
+            bout.append(("para", b))      # a transclusion must sit on its own line: it breaks the list
+        elif b:
             bout.append(ind + "- " + b.replace("\n", "\n" + ind + "  "))
         _list(r, post, k.get("children", []), ctx, depth + 1, cout, bout)
+
+
+def _join_list(lines):
+    """List lines -> markdown; ('para', text) entries become their own paragraphs between list runs."""
+    out, cur = [], []
+    for x in lines:
+        if isinstance(x, tuple):
+            if cur:
+                out.append("\n".join(cur))
+                cur = []
+            out.append(x[1])
+        else:
+            cur.append(x)
+    if cur:
+        out.append("\n".join(cur))
+    return "\n\n".join(out)
 
 
 def render(post, title, children, ctx, root_src=None):
@@ -448,13 +501,15 @@ def render(post, title, children, ctx, root_src=None):
         if ch.get("link") or any(not k.get("skip") for k in ch.get("children", [])):
             r.nested = True
         c, b = _node_text(r, post, ch, ctx)
-        c, b = _heading(ch, c), _heading(ch, b)
+        c = _heading(ch, c)
+        if not b.startswith("![["):           # no heading marks on a transclusion line
+            b = _heading(ch, b)
         cl, bl = [], []
         _list(r, post, ch.get("children", []), ctx, 0, cl, bl)
         if c or cl:
             cparas.append("\n\n".join(x for x in [c, "\n".join(cl)] if x))
         if b or bl:
-            bparas.append("\n\n".join(x for x in [b, "\n".join(bl)] if x))
+            bparas.append("\n\n".join(x for x in [b, _join_list(bl)] if x))
     r.canon = "\n\n".join(p for p in cparas if p) + "\n"
     r.body = "\n\n".join(p for p in bparas if p) + "\n"
     if not r.body.strip():
@@ -507,6 +562,18 @@ def auto_note(old_md, new_md):
     if touched:
         return "Edited: intro"
     return "Updated"
+
+
+def live_note(old_md, new_md):
+    """Note for links/transclusions that turned live: 'Linked: a, b; Quoted: c' ('' when none are new)."""
+    old_ids = set(link_ids(old_md))
+    linked, quoted = [], []
+    for m in LINK.finditer(new_md or ""):
+        if m.group(1) in old_ids:
+            continue
+        (quoted if m.start() > 0 and new_md[m.start() - 1] == "!" else linked).append(m.group(2))
+    return "; ".join(x for x in ["Linked: " + ", ".join(linked) if linked else "",
+                                 "Quoted: " + ", ".join(quoted) if quoted else ""] if x)
 
 
 def backlink_note(old_section, new_section, link_note=""):
@@ -609,10 +676,11 @@ def content_v1(b, title):
 
 
 def note_block(b, text):
+    """Agent note under a post. Goes through new_child (re-find + re-tag): a bare create (no #AI-GENERATED tag,
+    seen with tags + props in one CLI call) would otherwise be pushed as part of the post's text."""
     if DRY:
         return
-    L("upsert", "block", "--target-id", str(b), "--pos", "last-child", "--content", text,
-      "--update-tags", "[%d]" % AI, "--update-properties", "{:%s true}" % ACK)
+    new_child(parent_id=b, text=text, tags=[AI], props_edn="{:%s true}" % ACK)
 
 
 def set_props(b, edn):
@@ -837,8 +905,10 @@ def context(st, ps, status, items=None):
     bids = {b: p.get("bid") or (st["posts"].get(str(b)) or {}).get("id") for b, p in ps.items()}
     keep = {b for b, i in bids.items() if i and i in (items or {}) and literal_md_links(items[i].get("contentMd"))}
     quotes = {b: (st["posts"].get(str(b)) or {}).get("quotes") or {} for b in ps}
+    legacy = {b for b in ps if (st["posts"].get(str(b)) or {}).get("legacy_embeds")}
     ctx = Ctx(posts={b: {"title": p["title"], "bid": bids[b]} for b, p in ps.items()},
-              status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep, quotes=quotes)
+              status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep, quotes=quotes,
+              legacy_embeds=legacy)
     return tr, ctx
 
 
@@ -922,26 +992,41 @@ def publish_staged(st, b, rec, item, note=None):
 
 
 def series_add(st, b, p, item, ps):
-    """A public series post: embed under the hub heading, add to the hopper, drop 'Coming soon.'."""
+    """A public series post: add it under the hub heading (a [[ref]] block = link; a native embed = transclusion
+    when the hub's series_hubs entry says transclude), add it to the hopper, drop 'Coming soon.'."""
     rec = st["posts"][str(b)]
     hub = p["series"]
     if rec.get("series_added") == hub or hub not in ps:
         return
-    head = SERIES_HEADINGS.get(p.get("kind") or "")
-    if not head:
+    hcfg = SERIES_HUBS.get(str(hub)) or {}
+    head = {**SERIES_HEADINGS, **(hcfg.get("headings") or {})}.get(p.get("kind") or "")
+    if head is None:
         return
     if DRY:
-        print("would add block %d to series %d under '%s'" % (b, hub, head))
+        print("would add block %d to series %d under '%s'" % (b, hub, head or "(hub block)"))
         return
-    kids = q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % hub) or []
-    hb = next((c for c, t in kids if re.sub(r"^#+\s*", "", t or "").strip().lower() == head.lower()), None)
-    if not hb:
-        hb = new_child(parent_id=hub, text="## " + head)
-    have = q('[:find ?c . :in $ ?p ?l :where [?c :block/parent ?p] [?c :block/link ?l]]', "[%d %d]" % (hb, b))
-    if not have and EMBED_CMD:
+    if head:
+        kids = q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % hub) or []
+        hb = next((c for c, t in kids if re.sub(r"^#+\s*", "", t or "").strip().lower() == head.lower()), None)
+        if not hb:
+            hb = new_child(parent_id=hub, text="## " + head)
+    else:
+        hb = hub
+    have = q('[:find ?c . :in $ ?p ?l :where [?c :block/parent ?p] (or [?c :block/link ?l] [?c :block/refs ?l])]',
+             "[%d %d]" % (hb, b))
+    if not have and hcfg.get("transclude"):
+        if not EMBED_CMD:
+            raise RuntimeError("series hub %d wants embeds but embed_cmd is not configured" % hub)
         r = sh("%s %s %d %d" % (EMBED_CMD, shlex.quote(G), hb, b))
         if r.returncode != 0:
             raise RuntimeError("embed failed: %s" % (r.stdout + r.stderr)[-300:])
+        e = q('[:find ?c . :in $ ?p ?l :where [?c :block/parent ?p] [?c :block/link ?l]]', "[%d %d]" % (hb, b))
+        if e:
+            set_props(e, "{:%s true}" % ACK)
+    elif not have:
+        u = q('[:find ?u . :in $ ?b :where [?b :block/uuid ?u]]', "[%d]" % b)
+        c = new_child(parent_id=hb, text="[[%s]]" % u)
+        set_props(c, "{:%s true}" % ACK)
     for c, t in q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % hb) or []:
         if (t or "").strip().lower() == "coming soon.":
             L("remove", "block", "--id", str(c))
@@ -953,7 +1038,7 @@ def series_add(st, b, p, item, ps):
         else:
             print("hopper add %s: %s %s" % (item["id"], s, str(r)[:200]), file=sys.stderr)
     rec["series_added"] = hub
-    print("series: block %d added to hub %d (%s)" % (b, hub, head))
+    print("series: block %d added to hub %d (%s)" % (b, hub, head or "hub block"))
 
 
 def review(st, b, p, rec, item):
@@ -1092,9 +1177,7 @@ def process(st, b, p, r, sect, items, ps):
         # no author edits since the live version: links that turned live / backlink changes -> auto republish
         body_changed = rec.get("body_hash") not in (None, shash(r.body))
         if body_changed or section != live_sect:
-            old_ids = set(link_ids(live_body))
-            added = [m.group(2) for m in LINK.finditer(r.body) if m.group(1) not in old_ids]
-            ln = ("Linked: " + ", ".join(added)) if added else ("Updated links" if body_changed else "")
+            ln = live_note(live_body, r.body) or ("Updated links" if body_changed else "")
             note = backlink_note(live_sect, section, ln) if section != live_sect else cap(ln)
             newmd = md if body_changed else join_section(live_body, section)
             republish(st, b, rec, item, newmd, note)

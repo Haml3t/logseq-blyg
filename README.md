@@ -42,10 +42,20 @@ Studio owns ids, versions, feeds and mentions.
   posts a preview. This is used from a Telegram "Blyg drafts" topic.
 - **Nested outlines.** Children of a child block become a nested markdown list under it; a `## Heading` child
   is a heading and its children are its list.
-- **Post links.** An embed of another `#BlygPost` block, or a `[[ref]]` to one, becomes a blyg link
+- **Post links.** A `[[ref]]` / `((ref))` to another `#BlygPost` block becomes a blyg link
   `[[<blyg-id> | <post title>]]`. Until the target is public its title is plain text; when it goes public the
   referrer is republished with the note `Linked: <title>`.
-- **Link review gate (privacy guard).** A `[[ref]]` to anything that is *not* a `#BlygPost` holds the post. You get
+- **Transclusions (quotes).** A native Logseq embed (`{{embed ((uuid))}}`) of another `#BlygPost` becomes a
+  Blygger transclusion `![[<blyg-id> | <post title>]]` on its own line, so the whole target post shows inside
+  the referrer. Rule of thumb: ref = link, embed = quote. Inside a list the quote ends the list at that point
+  (Studio needs the directive alone on a line) and the list resumes after it. Until the target is public the
+  embed renders exactly like a pending link (plain title, same place); when it goes public the referrer is
+  republished with `Quoted: <title>` (drafts just get the new text). Studio facts: quotes resolve in threads only
+  (a post with child blocks is always a thread), a draft target can't be quoted (so the sync waits), the quote
+  is a snapshot of the target's version at the referrer's publish (a newer target version needs a republish of
+  the referrer), and nesting works: if A quotes B and B quotes C and D, A's page shows C and D inside B inside A.
+  Embeds of non-post blocks go through the link review gate, like refs.
+- **Link review gate (privacy guard).** A `[[ref]]` or embed of anything that is *not* a `#BlygPost` holds the post. You get
   one question (in the graph and in Telegram) per post + target, with three answers that stick:
   `placeholder` (a small placeholder post is created, linked, and published with the referrer), `text` (the
   target's title as plain text) or `remove` (drop the link text). Answer in a reply block under the question or
@@ -62,17 +72,21 @@ Studio owns ids, versions, feeds and mentions.
   - `living`: once the text has been stable for 10 minutes it is republished with a deterministic note
     (`Added: <new linked posts>`, `Edited: <sections>`, or `Updated`). `hold` turns a living post into staged.
 - **Series hubs.** A post with `series` = a hub post block and `post-kind` (`Dev log` / `Module`) is, once public,
-  embedded under the hub's matching heading (`series_headings` in config), added to a hopper
-  (`series_hoppers`), and the heading's `Coming soon.` line is dropped. A living hub then republishes itself.
+  added under the hub's matching heading (`series_headings` in config) as a ref block `[[uuid]]` (a link), added
+  to a hopper (`series_hoppers`), and the heading's `Coming soon.` line is dropped. A living hub then republishes
+  itself. Per hub, `series_hubs` overrides that: `{"<hub block>": {"headings": {"Module": ""}, "transclude": true}}`
+  puts the new post directly under the hub block (`""`) as a native embed (a quote) instead. Example: a
+  'Modules' post whose module posts quote themselves into it as they go public, and a hub that quotes the
+  whole Modules post under its `## Module docs` heading.
 
 ## What we're building next (the point of the project)
 
-Done (2026-12): links between shared notes become blyg links (embeds and refs), links to private notes go through
-a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
+Done (2026-12): links between shared notes become blyg links (refs) or transclusions (embeds), links to private
+notes go through a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
 Still open:
 
-1. **Transclusions.** An embed could become `![[blyg-id]]` (quote by reference at a version) instead of a link.
-   Kept as links for now: quotes must sit alone on a line, only work in threads and embed the whole post.
+1. **Partial quotes and quote refresh.** Embeds quote the whole post. Quoting a passage (`![[id]]` + a `>` block)
+   and republishing referrers when a quoted post gets a new version are not built.
 2. **Pages as posts.** A whole page (tagged or listed) becomes a thread, and its child blocks become fragments
    that the thread quotes in order. This is the "outline = thread of quoted fragments" mapping.
 3. **Agent-drafted change notes.** Today's notes are deterministic (`Added:` / `Edited:` / `Updated`). An agent
@@ -91,7 +105,8 @@ The design notes and prior-art survey are in [`docs/research/`](docs/research/).
 - `blyg-publish.py`: the sync. `sync` (the default, run by cron), `pull`, `publish <blyg-id|block-id> [--note ..]`,
   `link <post> <target> placeholder|text|remove`, `capture <text>`, `--dry-run`. Env `BLYG_QUIET=1` (print only),
   `BLYG_ONLY=<block,...>` (limit a run to some posts, for testing).
-- `tests/test_sync.py`: offline unit tests (render, backlinks, modes, link gate) against a fake Studio.
+- `tests/test_sync.py`: offline unit tests (render, transclusions, backlinks, modes, link gate, series) against a
+  fake Studio.
 - `blyg_api.py`: a tiny Studio REST client (`python3 blyg_api.py GET /items`).
 - `config.example.json`: copy it to `config.json` and fill it in.
 - `docs/research/`: the survey of note-app blyg clients, Telegram capture, change notes, blyg-atlas, and the
@@ -124,7 +139,7 @@ The ids are graph-specific db ids for now. Looking them up by name is on the lis
 
 ## Status / honesty notes
 
-- Blocks only so far. Page posts and transclusion are not built yet (see above).
+- Blocks only so far. Page posts are not built yet (see above).
 - The script is single-file and talks to one graph and one blyg.
 - The agent layer (drafting change notes, routing `/publish` from Telegram) is
   [Hermes Agent](https://github.com/NousResearch/hermes-agent). The sync script itself uses no LLM.

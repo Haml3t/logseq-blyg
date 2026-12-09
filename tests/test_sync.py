@@ -46,14 +46,57 @@ class Render(unittest.TestCase):
         r = bp.render(1, "T", [node("Dev logs", heading=2)], ctx())
         self.assertEqual(r.body, "T\n\n## Dev logs\n")
 
-    def test_embed_public_and_draft(self):
-        r = bp.render(1, "Hub", [node("## Dev logs", [node(link=10), node(link=20)])], ctx())
+    def test_ref_blocks_public_and_draft(self):
+        r = bp.render(1, "Hub", [node("## Dev logs", [node("[[%s]]" % U1), node("[[%s]]" % U2)])], ctx())
         self.assertIn("- [[%s | Post ten]]" % ("a" * 26), r.body)
         self.assertIn("- Post twenty\n", r.body)
         self.assertEqual(r.links, [10, 20])
         self.assertEqual(r.live, [10])
         self.assertEqual(r.pending, [20])
         self.assertIn("[[post:20]]", r.canon)
+
+    def test_ref_block_renders_like_old_embed(self):
+        # migration of the hub's dev-log embeds to ref blocks keeps the text byte-identical
+        c = ctx(legacy_embeds={1})
+        old = bp.render(1, "Hub", [node("## Dev logs", [node(link=10), node(link=20)])], c)
+        new = bp.render(1, "Hub", [node("## Dev logs", [node("[[%s]]" % U1), node("[[%s]]" % U2)])], ctx())
+        self.assertEqual(old.body, new.body)
+        self.assertEqual(old.body, "Hub\n\n## Dev logs\n\n- [[%s | Post ten]]\n- Post twenty\n" % ("a" * 26))
+
+    def test_embed_is_transclusion(self):
+        r = bp.render(1, "Mods", [node("Intro."), node(link=10), node(link=20)], ctx())
+        self.assertEqual(r.body, "Mods\n\nIntro.\n\n![[%s | Post ten]]\n\nPost twenty\n" % ("a" * 26))
+        self.assertEqual((r.live, r.pending, r.links), ([10], [20], [10, 20]))
+        self.assertIn("[[quote:10]]", r.canon)
+        self.assertNotIn("[[post:", r.canon)
+        pub = ctx(status={"a" * 26: "public", "b" * 26: "public"})
+        self.assertEqual(bp.render(1, "Mods", [node("Intro."), node(link=10), node(link=20)], pub).canon, r.canon)
+
+    def test_embed_in_list_breaks_list_only_when_live(self):
+        kids = [node("## Module docs", [node("before"), node(link=10), node("after"), node(link=20)])]
+        r = bp.render(1, "Hub", kids, ctx())
+        self.assertEqual(r.body, "Hub\n\n## Module docs\n\n- before\n\n![[%s | Post ten]]\n\n- after\n- Post twenty\n"
+                         % ("a" * 26))
+        self.assertTrue(r.nested)
+
+    def test_embed_heading_property_not_on_quote(self):
+        r = bp.render(1, "T", [dict(node(link=10), heading=2)], ctx())
+        self.assertEqual(r.body, "T\n\n![[%s | Post ten]]\n" % ("a" * 26))
+
+    def test_embed_of_non_post_goes_through_gate(self):
+        r = bp.render(1, "T", [node(link=30)], ctx())
+        self.assertEqual(r.gate, [(30, "Private page")])
+        r = bp.render(1, "T", [node(link=30)], ctx(decisions={(1, 30): {"decision": "text"}}))
+        self.assertEqual(r.body, "T\n\nPrivate page\n")
+
+    def test_legacy_embeds_render_as_links(self):
+        r = bp.render(1, "T", [node(link=10)], ctx(legacy_embeds={1}))
+        self.assertEqual(r.body, "T\n\n[[%s | Post ten]]\n" % ("a" * 26))
+        self.assertIn("[[post:10]]", r.canon)
+
+    def test_live_note(self):
+        self.assertEqual(bp.live_note("x", "![[%s | A]] and [[%s | B]]" % ("a" * 26, "b" * 26)), "Linked: B; Quoted: A")
+        self.assertEqual(bp.live_note("[[%s | A]]" % ("a" * 26), "[[%s | A]]" % ("a" * 26)), "")
 
     def test_canon_independent_of_status(self):
         kids = [node("see [[%s]] now" % U2)]
@@ -322,6 +365,41 @@ class Modes(unittest.TestCase):
         self.assertEqual(it["notes"][-1], "Linked: Post twenty")
         self.assertIn("[[%s | Post twenty]]" % ("b" * 26), it["published"]["contentMd"])
 
+    def _series(self, hubs):
+        made, shs = [], []
+        saved = {k: getattr(bp, k) for k in ("SERIES_HUBS", "EMBED_CMD", "new_child", "sh")}
+        self.addCleanup(lambda: [setattr(bp, k, v) for k, v in saved.items()])
+        bp.SERIES_HUBS = hubs
+        bp.EMBED_CMD = "embed"
+        bp.new_child = lambda parent_page=None, parent_id=None, text="", tags=(), props_edn=None: \
+            made.append((parent_id, text)) or 77
+        bp.sh = lambda cmd: shs.append(cmd) or type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        def fq(s, i=None):
+            if "?c ?t" in s:
+                return [(50, "## Module docs")] if "[96]" in (i or "") else []
+            if ":block/uuid" in s:
+                return U1
+            return None
+        bp.q = fq
+        self.st["posts"]["5"] = {"id": "a" * 26}
+        p = {"series": 96, "kind": "Module"}
+        bp.series_add(self.st, 5, p, {"id": "a" * 26}, {96: {}, 5: p})
+        return made, shs
+
+    def test_series_add_inserts_ref_block(self):
+        made, shs = self._series({})
+        self.assertEqual(made, [(50, "[[%s]]" % U1)])      # under the existing '## Module docs' heading
+        self.assertEqual(shs, [])
+        self.assertIn(("props", 77, "{:%s true}" % bp.ACK), self.logseq)
+        self.assertEqual(self.st["posts"]["5"]["series_added"], 96)
+
+    def test_series_add_transclude_hub_embeds_under_hub_block(self):
+        made, shs = self._series({"96": {"headings": {"Module": ""}, "transclude": True}})
+        self.assertEqual(made, [])
+        self.assertEqual(len(shs), 1)
+        self.assertTrue(shs[0].endswith(" 96 5"))
+
     def test_studio_edit_not_overwritten(self):
         rec, it = self.public_post()
         it["contentMd"] = it["published"]["contentMd"] = "Title\n\nStudio wording\n"
@@ -581,7 +659,7 @@ class StructuredWords(unittest.TestCase):
         return [tnode(101, "Intro paragraph with a #\u200btag-looking word."),
                 tnode(102, "## Section"),
                 tnode(103, "List head", [tnode(104, "first item"), tnode(105, "second item\nwrapped line"),
-                                         tnode(106, link=10)]),
+                                         tnode(106, "[[%s]]" % U1)]),
                 tnode(107, "see [[%s]] there" % U1),
                 tnode(108, "a note", skip=True)]
 
