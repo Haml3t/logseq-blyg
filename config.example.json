@@ -15,7 +15,8 @@
     "publish_changes": "user.property/publish-changes-XXXXXXXX",
     "series": "user.property/series-XXXXXXXX",
     "post_kind": "user.property/post-kind-XXXXXXXX",
-    "related": "user.property/related-XXXXXXXX"
+    "related": "user.property/related-XXXXXXXX",
+    "blyg_src": "user.property/blyg-src-XXXXXXXX"
   },
   "logseq_cmd": "logseq",
   "logseq_ssh_host": null,

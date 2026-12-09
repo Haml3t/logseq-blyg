@@ -28,6 +28,16 @@ Studio owns ids, versions, feeds and mentions.
   the journal day it was created, with its `blyg-id`, its URL and a note naming what it replies to or quotes.
   Studio edits rewrite the Logseq copy as long as you haven't also edited it there. An edit on both sides produces
   one conflict notice and nothing gets overwritten.
+- **Round trip, byte for byte.** Things Logseq would turn into tags or refs (`#1`, `#Recipe`, a literal `[[`)
+  get a zero-width space on the way in, removed again on the way out. Studio links `[[<id> | label]]` show in
+  Logseq as markdown links to the item's page and go back as the same Studio link. A quote (`![[<id>]]`) shows
+  as a readable 'Quoted from ...' line; its original markdown is kept in the hidden `blyg-src` property and sent
+  back verbatim (edit a quote in Studio: if you edit the readable line in Logseq you get one notice and the
+  quote stays as it was). So a post written in Studio stays two-way; it only turns one-way (`lossy`) when a
+  paragraph really can't make the trip, e.g. a link whose URL can't be found.
+- **Structured posts take word edits from Studio.** A post built from a Logseq tree (links, embeds, nested lists)
+  takes Studio edits that only change words inside paragraphs or list items that map to plain Logseq blocks.
+  Anything else (a link, the list structure, the number of blocks, the title) gets one notice instead.
 - **Telegram capture.** `blyg-publish.py capture <text>` creates a new `#BlygPost` journal block and a draft, and
   posts a preview. This is used from a Telegram "Blyg drafts" topic.
 - **Nested outlines.** Children of a child block become a nested markdown list under it; a `## Heading` child
@@ -102,7 +112,8 @@ Requirements:
 Steps:
 1. Create the tag `BlygPost` and the properties `publish` (checkbox), `blyg-id`, `blyg-url` and an ack
    property in your graph. For links and modes also: `publish-mode` (choice manual/staged/living), `hold` and
-   `publish-changes` (checkboxes), `series` (node), `post-kind` (choice Dev log/Module/Hub), `related` (node, many).
+   `publish-changes` (checkboxes), `series` (node), `post-kind` (choice Dev log/Module/Hub), `related` (node, many),
+   `blyg-src` (text, hidden: `logseq upsert property --name blyg-src --type default --hide true`).
    Put the tag's db id and the full property idents (`user.property/<name>-<suffix>`) into `config.json`
    (`questions.parent` = the block that collects link questions). Config is read from `$BLYG_CONFIG`, then
    `config.json` next to the script, then `~/.config/logseq-blyg/config.json`.

@@ -487,6 +487,174 @@ class LossyMigration(unittest.TestCase):
         self.assertTrue(any("can't hold" in s for s in self.said))
 
 
+def qnode(text, src, nid=None):
+    n = node(text)
+    n.update(src=src, id=nid)
+    return n
+
+
+class Quotes(unittest.TestCase):
+    """Fix 3: a quote paragraph keeps its Studio markdown in blyg-src and goes back verbatim."""
+    MD = ("My take #1\n\n![[%s | Their post]]\n> a passage\n>\n> more\n\nAnd [[%s | a link]] after." % (FOREIGN, OWN))
+
+    def pulled(self):
+        blocks, lossy = bp.to_blocks(self.MD, {FOREIGN: (FOREIGN_URL, "Ann")}, {OWN: OWN_URL})
+        return blocks, lossy
+
+    def test_pull_keeps_source(self):
+        blocks, lossy = self.pulled()
+        self.assertFalse(lossy)
+        self.assertEqual(blocks[1][1], "![[%s | Their post]]\n> a passage\n>\n> more" % FOREIGN)
+        self.assertTrue(blocks[1][0].startswith("Quoted from Ann 'Their post' %s" % FOREIGN_URL))
+        self.assertEqual([b[1] for b in blocks if b[1]], [blocks[1][1]])
+        self.assertTrue(bp.to_logseq(self.MD, {})[1])       # the plain-paragraph API still calls quotes lossy
+
+    def test_push_unchanged_sends_original(self):
+        blocks, _ = self.pulled()
+        c = ctx(quotes={1: bp.quote_map(blocks)})
+        kids = [qnode(t, s, 100 + i) for i, (t, s) in enumerate(blocks[1:])]
+        r = bp.render(1, blocks[0][0], kids, c)
+        self.assertEqual(r.body, self.MD + "\n")
+        self.assertEqual(r.quote_edits, [])
+
+    def test_edited_quote_block_flagged_rest_still_renders(self):
+        blocks, _ = self.pulled()
+        c = ctx(quotes={1: bp.quote_map(blocks)})
+        kids = [qnode(t, s, 100 + i) for i, (t, s) in enumerate(blocks[1:])]
+        kids[0]["title"] += " (my comment)"
+        kids[1]["title"] = kids[1]["title"].replace("after.", "after, edited.")
+        r = bp.render(1, blocks[0][0], kids, c)
+        self.assertEqual(r.quote_edits, [100])
+        self.assertIn(blocks[1][1], r.body)
+        self.assertNotIn("my comment", r.body)
+        self.assertTrue(r.body.endswith("after, edited.\n"))
+
+    def test_root_quote(self):
+        md = "![[%s]]\n\nmine" % FOREIGN
+        blocks, lossy = bp.to_blocks(md, {})
+        self.assertFalse(lossy)
+        r = bp.render(1, blocks[0][0], [node(blocks[1][0])], ctx(quotes={1: bp.quote_map(blocks)}), root_src=blocks[0][1])
+        self.assertEqual((r.body, r.quote_edits), (md + "\n", []))
+
+    def test_write_children_sets_src(self):
+        calls = []
+        old_L, old_q = bp.L, bp.q
+        bp.L = lambda *a: calls.append(a) or {}
+        bp.q = lambda s, i=None: [[11, "a", "x"], [12, "b", "Quoted"]] if ":block/order" in s else []
+        try:
+            bp.write_children(5, [("x", None), ("Quoted", "![[%s]]" % FOREIGN)])
+        finally:
+            bp.L, bp.q = old_L, old_q
+        self.assertIn(("upsert", "block", "--target-id", "5", "--pos", "last-child", "--content", "Quoted",
+                       "--update-properties", '{:%s "![[%s]]"}' % (bp.BSRC, FOREIGN)), calls)
+
+    def test_process_one_notice_then_pushes_other_edits(self):
+        t = Modes("run")
+        t.setUp()
+        md = "Title\n\n![[%s | Q]]\n\nPara" % FOREIGN
+        blocks, _ = bp.to_blocks(md, {})
+        it = t.fs.add("q" * 26, md)
+        t.st["posts"]["8"] = {"id": it["id"], "origin": "studio", "lossy": False, "hv": 2, "revision": 1,
+                              "quotes": bp.quote_map(blocks)}
+        kids = [qnode(blocks[1][0], blocks[1][1], 81), node("Para")]
+        c = ctx(posts={}, status={}, quotes={8: bp.quote_map(blocks)})
+        t.run_one(8, "Title", kids, c=c)                         # converge: same text
+        self.assertFalse(t.st["posts"]["8"]["lossy"])
+        kids = [qnode(blocks[1][0] + " edited", blocks[1][1], 81), node("Para edited")]
+        t.run_one(8, "Title", kids, c=ctx(posts={}, status={}, quotes={8: bp.quote_map(blocks)}))
+        self.assertEqual(it["contentMd"], "Title\n\n![[%s | Q]]\n\nPara edited\n" % FOREIGN)
+        self.assertEqual(len([s for s in t.said if "quotes another post" in s]), 1)
+        t.run_one(8, "Title", kids, c=ctx(posts={}, status={}, quotes={8: bp.quote_map(blocks)}))
+        self.assertEqual(len([s for s in t.said if "quotes another post" in s]), 1)   # once
+
+
+def tnode(nid, title="", children=(), link=None, heading=None, skip=False):
+    n = node(title, children, link, heading, skip)
+    n["id"] = nid
+    return n
+
+
+class StructuredWords(unittest.TestCase):
+    """Fix 4: word-only Studio edits flow into structured posts; anything else stays a notice."""
+
+    def tree(self):
+        return [tnode(101, "Intro paragraph with a #\u200btag-looking word."),
+                tnode(102, "## Section"),
+                tnode(103, "List head", [tnode(104, "first item"), tnode(105, "second item\nwrapped line"),
+                                         tnode(106, link=10)]),
+                tnode(107, "see [[%s]] there" % U1),
+                tnode(108, "a note", skip=True)]
+
+    def base(self):
+        return bp.render(1, "Title", self.tree(), ctx()).body
+
+    def test_base_shape(self):
+        self.assertEqual(self.base(), "Title\n\nIntro paragraph with a #tag-looking word.\n\n## Section\n\nList head\n\n"
+                         "- first item\n- second item\n  wrapped line\n- [[%s | Post ten]]\n\nsee [[%s | Post ten]] there\n"
+                         % ("a" * 26, "a" * 26))
+
+    def test_word_edits_applied(self):
+        new = self.base().replace("Intro paragraph", "Intro para").replace("first item", "first thing") \
+            .replace("wrapped line", "wrapped #line").rstrip("\n")
+        e = bp.word_edits(1, "Title", self.tree(), ctx(), new)
+        self.assertEqual(e, [(101, "Intro para with a #\u200btag-looking word."), (104, "first thing"),
+                             (105, "second item\nwrapped #\u200bline")])
+
+    def test_no_change(self):
+        self.assertEqual(bp.word_edits(1, "Title", self.tree(), ctx(), self.base()), [])
+
+    def test_refused(self):
+        b = self.base()
+        for new in (b.replace("Post ten]] there", "Other]] there"),          # link label in a ref block
+                    b.replace("- first item\n", ""),                         # block count
+                    b.replace("- first item", "1. first item"),              # list marker
+                    b.replace("Title", "New title"),                         # root title
+                    b.replace("## Section", "## Sections"),                  # heading text is a leaf... allowed?
+                    b.replace("Intro paragraph with", "Intro\n\nparagraph with"),   # new paragraph
+                    b.replace("first item", "first [[%s | link]]" % OWN)):   # link added
+            e = bp.word_edits(1, "Title", self.tree(), ctx(), new)
+            if "Sections" in new:
+                self.assertEqual(e, [(102, "## Sections")])
+            else:
+                self.assertIsNone(e, new)
+
+    def run_pull(self, new, cur_hash="h"):
+        said, writes = [], []
+        bp.say = lambda st, t: said.append(t)
+        bp.L = lambda *a: writes.append(a) or {}
+        bp.posts = lambda: {1: {"title": "Title", "src": None}}
+        bp.context = lambda st, ps, status, items=None: ({1: self.tree()}, ctx())
+        bp.canon_hash = lambda st, b, ps=None: "h2"
+        rec = {"id": "x" * 26, "structured": True, "hash": "h", "studio_hash": "old", "revision": 1}
+        bp.pull_update({"posts": {"1": rec}}, 1, rec, {"id": "x" * 26, "status": "draft", "contentMd": new,
+                                                        "revision": 2}, cur_hash, {}, {1: {"title": "Title"}})
+        return rec, said, writes
+
+    def test_pull_update_structured_words(self):
+        rec, said, writes = self.run_pull(self.base().replace("second item", "2nd item"))
+        self.assertEqual(writes, [("upsert", "block", "--id", "105", "--content", "2nd item\nwrapped line")])
+        self.assertEqual((rec["hash"], rec["studio_hash"], rec["revision"]), ("h2", bp.sshash(self.base().replace("second item", "2nd item")), 2))
+        self.assertTrue(any("1 paragraph block" in s for s in said))
+
+    def test_pull_update_structured_other_edit_notice(self):
+        rec, said, writes = self.run_pull(self.base() + "\nNew paragraph\n")
+        self.assertEqual(writes, [])
+        self.assertTrue(any("more than word changes" in s for s in said))
+        self.assertEqual(rec["studio_hash"], "old")
+
+    def test_pull_update_conflict_writes_nothing(self):
+        rec, said, writes = self.run_pull(self.base().replace("second item", "2nd item"), cur_hash="edited")
+        self.assertEqual(writes, [])
+        self.assertTrue(any("Conflict" in s for s in said))
+
+    def setUp(self):
+        self._saved = {k: getattr(bp, k) for k in ("say", "L", "posts", "context", "canon_hash", "q")}
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(bp, k, v)
+
+
 class GateAnswers(unittest.TestCase):
     def test_read_answers(self):
         st = {"posts": {}, "gate": {"5:30": {"post": 5, "target": 30, "q": 77, "decision": None, "title": "P"}}}

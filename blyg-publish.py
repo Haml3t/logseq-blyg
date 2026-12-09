@@ -31,7 +31,14 @@ After publish, per-post `publish-mode` (choice manual (default) | staged | livin
 Series: a #BlygPost with `series` = hub block and `post-kind` (Dev log | Module) is, once public, embedded under the
 hub's matching heading (config series_headings), added to the series hopper (config series_hoppers), and the
 'Coming soon.' child of that heading is removed. A living hub then republishes itself ('Added: <title>').
-Structured posts (links/embeds/nesting) are not rewritten from Studio edits (one notice instead).
+Structured posts (links/embeds/nesting): a Studio edit that only changes words inside paragraphs/list items that map
+1:1 to plain Logseq leaf blocks is applied to those blocks; anything else (links, embeds, list structure, block count,
+the title) gets one notice instead. Both sides edited -> one conflict notice, nothing written.
+Round trip (2026-12-09): the pull's escapes (`#word`, `[[`, `((` get a zero-width space) are undone on push; Studio
+links `[[id | label]]` live in Logseq as `[label](<item url>)` and go back as `[[id | label]]`; a quote paragraph
+keeps its Studio markdown in the hidden `blyg-src` property and goes back verbatim unless its Logseq text was edited
+(then one notice; the rest of the post still syncs). A post is `lossy` (one-way) only when a paragraph can't make the
+trip (e.g. a link whose URL can't be found).
 
 Also: Telegram previews in a 'Blyg drafts' topic, `/publish` replies, `capture <text>`, and the Studio -> Logseq
 pull (posts written in Studio land on their journal day). Refuses empty text and unresolvable [[...]].
@@ -68,6 +75,7 @@ P = CFG["properties"]                # user.property/<name>-<suffix> idents in y
 ACK, PUB, BID, BURL = P["ack"], P["publish"], P["blyg_id"], P["blyg_url"]
 MODE, HOLD, PCH = P.get("publish_mode"), P.get("hold"), P.get("publish_changes")
 SERIES, KIND, RELATED = P.get("series"), P.get("post_kind"), P.get("related")
+BSRC = P.get("blyg_src")             # hidden text property: original Studio markdown of a quote paragraph
 QCFG = CFG.get("questions", {})      # {"parent": block id, "tags": [tag ids]}
 SERIES_HEADINGS = CFG.get("series_headings", {"Dev log": "Dev logs", "Module": "Module docs"})
 SERIES_HOPPERS = {str(k): v for k, v in CFG.get("series_hoppers", {}).items()}
@@ -297,11 +305,13 @@ class Ctx:
     (db id, title)} for refs; titles: {db id: title}; decisions: {(post, target): {"decision", "placeholder"}};
     tag_ids: inline #tags to drop (the post tag itself)."""
 
-    def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=(), keep_md=()):
+    def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=(), keep_md=(),
+                 quotes=None):
         self.posts, self.status = posts or {}, status or {}
         self.ents, self.titles = ents or {}, titles or {}
         self.decisions, self.tag_ids = decisions or {}, set(tag_ids)
         self.keep_md = set(keep_md)     # posts whose item-page markdown links stay markdown (literal_md_links)
+        self.quotes = quotes or {}      # {post: {shash(src): shash(text shown at pull)}} (state posts[].quotes)
 
 
 class Render:
@@ -309,6 +319,7 @@ class Render:
         self.canon = self.body = ""
         self.links, self.live, self.pending, self.gate, self.problems = [], [], [], [], []
         self.nested, self.nkids = False, 0
+        self.quote_edits = []           # blocks holding a Studio quote whose Logseq text was edited since the pull
 
 
 def _post_link(r, target, ctx, canon_parts, body_parts):
@@ -379,12 +390,24 @@ def conv(r, post, text, ctx):
     return c.strip(), b.strip()
 
 
+def _quote(r, post, n, title, c, ctx):
+    """A block carrying blyg-src (a Studio quote paragraph): Studio gets the saved original verbatim. If the shown
+    text was edited in Logseq since the pull, the original still goes out and the edit is reported."""
+    src = n.get("src")
+    if ctx.quotes.get(post, {}).get(shash(src)) != shash((title or "").strip()):
+        r.quote_edits.append(n.get("id", "root"))
+    return c, src.strip()
+
+
 def _node_text(r, post, n, ctx):
     if n.get("link"):
         canon, body = [], []
         _target(r, post, n["link"], ctx.titles.get(n["link"], ""), ctx, canon, body)
         return "".join(canon), "".join(body)
-    return conv(r, post, n.get("title") or "", ctx)
+    c, b = conv(r, post, n.get("title") or "", ctx)
+    if n.get("src"):
+        return _quote(r, post, n, n.get("title"), c, ctx)
+    return c, b
 
 
 def _heading(n, text):
@@ -407,13 +430,16 @@ def _list(r, post, kids, ctx, depth, cout, bout):
         _list(r, post, k.get("children", []), ctx, depth + 1, cout, bout)
 
 
-def render(post, title, children, ctx):
-    """post = block id, title = root title, children = [{title, heading, link, skip, children}] in order.
+def render(post, title, children, ctx, root_src=None):
+    """post = block id, title = root title, children = [{title, heading, link, skip, src, children}] in order
+    (src = blyg-src of a quote paragraph, root_src the same for the root block).
     -> Render: canon (status-independent text = what the author wrote; its hash is the Logseq-edit signal),
     body (markdown sent to Studio, without the backlink section), links/live/pending (post block ids),
     gate [(target id, title)], problems."""
     r = Render()
     c0, b0 = conv(r, post, title.strip(), ctx)
+    if root_src:
+        c0, b0 = _quote(r, post, {"src": root_src, "id": post}, title, c0, ctx)
     cparas, bparas = [c0], [b0]
     for ch in children:
         if ch.get("skip"):
@@ -528,9 +554,10 @@ def posts():
     bids = choice(BID)
     series = dict(q('[:find ?b ?s :in $ ?tag :where [?b :block/tags ?tag] [?b :%s ?s]]' % SERIES, "[%d]" % TAG) or []) if SERIES else {}
     pages = dict(q('[:find ?b ?pg :in $ ?tag :where [?b :block/tags ?tag] [?b :block/page ?pg]]', "[%d]" % TAG) or [])
+    srcs = choice(BSRC)
     return {r[0]: {"title": r[1], "publish": r[0] in pub, "hold": r[0] in hold, "publish_changes": r[0] in pch,
                    "mode": (mode.get(r[0]) or "manual").lower(), "kind": kind.get(r[0]), "series": series.get(r[0]),
-                   "bid": bids.get(r[0]), "page": pages.get(r[0], r[0])} for r in rows}
+                   "bid": bids.get(r[0]), "page": pages.get(r[0], r[0]), "src": srcs.get(r[0])} for r in rows}
 
 
 def trees(ps):
@@ -540,15 +567,16 @@ def trees(ps):
         return {}, {}, {}
     rows = q('[:find (pull ?c [:db/id :block/title :block/order :logseq.property/heading {:block/parent [:db/id]} '
              '{:block/link [:db/id :block/title]} {:block/tags [:db/id]} {:logseq.property/created-from-property [:db/id]} '
-             '{:block/refs [:db/id :block/uuid :block/title]}]) :in $ [?pg ...] :where [?c :block/page ?pg]]',
-             json.dumps([pages])) or []
+             '{:block/refs [:db/id :block/uuid :block/title]}%s]) :in $ [?pg ...] :where [?c :block/page ?pg]]'
+             % (" {:%s [:block/title]}" % BSRC if BSRC else ""), json.dumps([pages])) or []
     kids, ents, titles = {}, {}, {}
     for (n,) in rows:
         tags = {t["db/id"] for t in n.get("block/tags") or []}
         h = n.get("logseq.property/heading")
         node = {"id": n["db/id"], "title": n.get("block/title") or "", "order": n.get("block/order") or "",
                 "heading": h if isinstance(h, int) else None, "link": (n.get("block/link") or {}).get("db/id"),
-                "skip": AI in tags or bool(n.get("logseq.property/created-from-property")), "children": []}
+                "skip": AI in tags or bool(n.get("logseq.property/created-from-property")), "children": [],
+                "src": (n.get(BSRC) or {}).get("block/title") if BSRC and isinstance(n.get(BSRC), dict) else None}
         kids.setdefault((n.get("block/parent") or {}).get("db/id"), []).append(node)
         if node["link"]:
             titles[node["link"]] = (n.get("block/link") or {}).get("block/title") or ""
@@ -802,16 +830,22 @@ def preview(st, b, item, md):
         % (item.get("kind", "?"), len(md), first, item["id"], b, AGENT, item["id"]))
 
 
-def build(st, ps, status, items=None):
-    """Render every post + compute backlink sections (from PUBLIC referrers only). items (Studio, by id) tell
-    which posts keep literal item-page markdown links."""
+def context(st, ps, status, items=None):
+    """-> (trees {post: children}, Ctx). items (Studio, by id) tell which posts keep literal item-page md links."""
     tr, ents, titles = trees(ps)
     decisions = {(v["post"], v["target"]): v for v in st.get("gate", {}).values()}
     bids = {b: p.get("bid") or (st["posts"].get(str(b)) or {}).get("id") for b, p in ps.items()}
     keep = {b for b, i in bids.items() if i and i in (items or {}) and literal_md_links(items[i].get("contentMd"))}
+    quotes = {b: (st["posts"].get(str(b)) or {}).get("quotes") or {} for b in ps}
     ctx = Ctx(posts={b: {"title": p["title"], "bid": bids[b]} for b, p in ps.items()},
-              status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep)
-    rs = {b: render(b, p["title"], tr.get(b, []), ctx) for b, p in ps.items()}
+              status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep, quotes=quotes)
+    return tr, ctx
+
+
+def build(st, ps, status, items=None):
+    """Render every post + compute backlink sections (from PUBLIC referrers only)."""
+    tr, ctx = context(st, ps, status, items)
+    rs = {b: render(b, p["title"], tr.get(b, []), ctx, p.get("src")) for b, p in ps.items()}
     return rs, backlinks(rs, ctx, {b: p["title"] for b, p in ps.items()}), ctx
 
 
@@ -958,6 +992,12 @@ def process(st, b, p, r, sect, items, ps):
         for t, title in r.gate:
             ask(st, b, p["title"], t, title)
         return
+    if r.quote_edits and rec.get("quote_notice") != shash(r.canon):
+        say(st, "Block %d (%s): you edited a paragraph that quotes another post (block %s). Logseq only holds a "
+                "readable copy of a quote, so Studio keeps the original quote and the rest of the post still syncs. "
+                "To change the quote, edit it in Studio; or tell me what you meant." % (
+                    b, rec.get("id") or "no draft yet", ", ".join(map(str, r.quote_edits))))
+        rec["quote_notice"] = shash(r.canon)
     h = shash(r.canon)
     section = sect.get(b, "")
     md = join_section(r.body, section)
@@ -1173,12 +1213,14 @@ def sync(st, only=None, items=None):
 # - A Studio item with no state record becomes a #BlygPost block on the journal day it was created: first
 #   paragraph = the block, one child per further paragraph, blyg-id set, plus an #AI-GENERATED 'From Studio'
 #   child (reply-to / quoted sources).
-# - Blyg transclusions (![[id | label]]) and #words would become Logseq pages/tags, so they are rewritten to plain
-#   text + URL; such records are marked `lossy` and Logseq edits are never pushed back over them.
+# - #words, [[ and (( would become Logseq tags/refs: a zero-width space goes in (undone on push). Blyg links
+#   [[id | label]] become markdown links to the item's page (undone on push). Quotes (![[id ...]]) show as
+#   'Quoted from ...' text; the paragraph's original markdown goes in the hidden blyg-src property and is sent back
+#   verbatim. A record is `lossy` only if some paragraph can't round-trip; Logseq edits never push over those.
 # - The generated '## Linked from' section is stripped first and never lands in Logseq.
-# - Studio text changed (studio_hash) and the Logseq copy untouched since the last sync -> Logseq is rewritten,
-#   except for structured posts (links/embeds/nesting live in the Logseq tree): one notice instead.
-#   Both changed -> one conflict notice, nothing written.
+# - Studio text changed (studio_hash) and the Logseq copy untouched since the last sync -> Logseq is rewritten;
+#   structured posts (links/embeds/nesting live in the Logseq tree) only take word-level paragraph edits
+#   (word_edits), anything else -> one notice. Both changed -> one conflict notice, nothing written.
 def sources(item):
     """id -> (url, author) for transcluded / stubbed items, from stubOf and the public item JSON."""
     m = {}
@@ -1212,6 +1254,14 @@ def to_logseq(md, srcs, urls=None):
     `[label](<item url>)` when the item's URL is known (urls: id -> url); `#word`, `[[`, `((` get a zero-width
     space (escape_ls). Both are undone by studio_text() on push, so lossy = the push render of the paragraphs
     would NOT give back the same paragraphs (quotes, unknown link URLs, odd label spacing...)."""
+    blocks, lossy = to_blocks(md, srcs, urls)
+    return [t for t, _ in blocks], lossy or any(src for _, src in blocks)
+
+
+def to_blocks(md, srcs, urls=None):
+    """Like to_logseq, but a paragraph holding a quote (`![[id ...]]`) comes with its original markdown as `src`
+    (saved in the hidden blyg-src property and sent back verbatim), so quotes no longer make a post lossy.
+    -> ([(shown text, src or None)], lossy)."""
     md = strip_backlinks(md)
     urls = urls or {}
     keep = literal_md_links(md)     # the text writes item-page markdown links itself: those stay, blyg links can't
@@ -1226,9 +1276,16 @@ def to_logseq(md, srcs, urls=None):
             return "%s (%s)" % (lab or "link", u or "blyg item %s" % mt.group(1))
         bits = ["Quoted from", au or "", ("'%s'" % lab) if lab else "", url_ or "(blyg item %s)" % mt.group(1)]
         return " ".join(b for b in bits if b)
-    paras = split_paras(escape_ls(TRANS.sub(rep, md)))
-    lossy = [studio_text(p, not keep) for p in paras] != split_paras(md)
-    return paras, lossy
+    out, lossy = [], False
+    for para in split_paras(md):
+        shown = escape_ls(TRANS.sub(rep, para)).strip()
+        if any(m.group(0).startswith("!") for m in TRANS.finditer(para)):
+            out.append((shown, para))
+            lossy = lossy or not BSRC          # nowhere to keep the original: can't send it back
+        else:
+            out.append((shown, None))
+            lossy = lossy or studio_text(shown, not keep) != para
+    return out, lossy
 
 
 _IMPORTED = {}
@@ -1298,16 +1355,54 @@ def source_note(item, srcs):
     return " ".join(bits)
 
 
+def src_edn(src):
+    return "{:%s %s}" % (BSRC, json.dumps(src, ensure_ascii=False))
+
+
+def body_kids(b):
+    """Direct children of a post that are body paragraphs (not agent notes, not property values), in order."""
+    rows = q('[:find ?c ?o ?t :in $ ?p ?ai :where [?c :block/parent ?p] [?c :block/order ?o] [?c :block/title ?t] '
+             '(not [?c :logseq.property/created-from-property _]) (not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
+    return [(c, t) for c, _, t in sorted(rows, key=lambda r: r[1])]
+
+
 def write_children(b, paras):
-    for p in paras:
-        L("upsert", "block", "--target-id", str(b), "--pos", "last-child", "--content", p)
+    """paras = [text] or [(text, src)]: one child block each; src (a quote's original markdown) goes into the
+    hidden blyg-src property, checked and re-applied after the write (the CLI can drop properties)."""
+    paras = [x if isinstance(x, tuple) else (x, None) for x in paras]
+    for text, src in paras:
+        a = ["upsert", "block", "--target-id", str(b), "--pos", "last-child", "--content", text]
+        if src and BSRC:
+            a += ["--update-properties", src_edn(src)]
+        L(*a)
     # Body paragraphs synced from Studio are the post itself, not notes for the agent: ack them so the
     # graph monitor doesn't relist each one. Ack-only writes on untagged blocks go to the gate's acks file.
     if paras:
-        kids = q('[:find [?c ...] :in $ ?p ?ai :where [?c :block/parent ?p] (not [?c :logseq.property/created-from-property _]) '
-                 '(not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
-        for c in kids:
+        kids = body_kids(b)
+        for c, _ in kids:
             L("upsert", "block", "--id", str(c), "--update-properties", "{:%s true}" % ACK)
+        if BSRC and any(src for _, src in paras):
+            have = dict(q('[:find ?c ?v :in $ ?p :where [?c :block/parent ?p] [?c :%s ?x] [?x :block/title ?v]]' % BSRC,
+                          "[%d]" % b) or [])
+            if len(kids) != len(paras):
+                raise RuntimeError("block %d: wrote %d paragraphs, found %d" % (b, len(paras), len(kids)))
+            for (c, _), (_, src) in zip(kids, paras):
+                if src and have.get(c) != src:
+                    set_props(c, src_edn(src))
+
+
+def quote_map(blocks):
+    """{shash(src): shash(shown)} for the quote paragraphs of a pull (state posts[].quotes)."""
+    return {shash(src): shash(t.strip()) for t, src in blocks if src}
+
+
+def set_root_src(b, src, had=None):
+    if not BSRC or DRY:
+        return
+    if src:
+        set_props(b, src_edn(src))
+    elif had:
+        L("upsert", "block", "--id", str(b), "--remove-properties", "[:%s]" % BSRC)
 
 
 def canon_hash(st, b, ps=None):
@@ -1315,13 +1410,14 @@ def canon_hash(st, b, ps=None):
     ps = ps or posts()
     if b not in ps:
         return None
-    rs, _, _ = build(st, {b: ps[b]}, {})
-    return shash(rs[b].canon)
+    tr, ctx = context(st, ps, {})     # all posts: a link to another post must hash as in the sync's own build
+    return shash(render(b, ps[b]["title"], tr.get(b, []), ctx, ps[b].get("src")).canon)
 
 
 def pull_new(st, item, items=None):
     srcs = sources(item)
-    paras, lossy = to_logseq(item.get("contentMd", ""), srcs, link_urls(item.get("contentMd"), items, st))
+    blocks, lossy = to_blocks(item.get("contentMd", ""), srcs, link_urls(item.get("contentMd"), items, st))
+    paras = [t for t, _ in blocks]
     if not paras:
         return
     item["_lossy"] = lossy
@@ -1346,9 +1442,10 @@ def pull_new(st, item, items=None):
         L("upsert", "block", "--id", str(b), "--update-tags", "[%d]" % TAG, "--update-properties", '{:%s "%s"}' % (BID, item["id"]))
     rec = st["posts"].setdefault(str(b), {})
     rec.update(id=item["id"], origin="studio", lossy=lossy, revision=item.get("revision"),
-               studio_hash=sshash(item.get("contentMd")), hv=2)
+               studio_hash=sshash(item.get("contentMd")), hv=2, quotes=quote_map(blocks))
     save(st)
-    write_children(b, paras[1:])
+    set_root_src(b, blocks[0][1])
+    write_children(b, blocks[1:])
     note_block(b, source_note(item, srcs))
     if item.get("status") == "public":
         rec["published"] = url(item)
@@ -1359,7 +1456,119 @@ def pull_new(st, item, items=None):
         jt, b, item.get("status"), paras[0][:60], " " + rec["published"] if rec.get("published") else ""))
 
 
-def pull_update(st, b, rec, item, cur_hash=None, items=None):
+HOLE = "\x00%d\x00"
+_MARK = re.compile(r"^\s*(#{1,6} |[-*+] |\d+[.)] |> )?")
+_TARGETS = re.compile(r"!?\[\[\s*([0-9a-z]{20,32})|\]\(([^)\s]+)\)")
+
+
+def _targets(t):
+    return [m.group(1) or m.group(2) for m in _TARGETS.finditer(t or "")]
+
+
+def logseq_text(studio, old_title, links=True):
+    """A Studio paragraph edit -> Logseq block text (inverse of studio_text), reusing the old block's link URLs."""
+    urls = {m.group(3): m.group(2) for m in MDLINK.finditer(old_title or "")}
+
+    def rep(m):
+        if m.group(0).startswith("!") or not links or m.group(1) not in urls or not m.group(2):
+            return m.group(0)
+        return "[%s](%s)" % (m.group(2).strip(), urls[m.group(1)])
+    return escape_ls(TRANS.sub(rep, studio))
+
+
+def word_edits(post, title, kids, ctx, new_md, root_src=None):
+    """FIX for structured posts: a Studio edit that only changes words inside paragraphs/list items that map 1:1
+    to plain Logseq leaf blocks (no refs, embeds or children) -> [(block id, new Logseq text)] for the changed
+    ones. None when anything else changed (links, embeds, list structure, block count, headings, the title...)."""
+    holes = []
+
+    def mark(nodes, depth):
+        out = []
+        for n in nodes:
+            m = dict(n)
+            t = n.get("title") or ""
+            leaf = (not n.get("skip") and not n.get("link") and not n.get("src") and t.strip()
+                    and not any(not k.get("skip") for k in n.get("children", [])) and not REF.search(t)
+                    and not (n.get("heading") and re.match(r"^#{1,6} ", t)))
+            if leaf:
+                m["title"] = HOLE % len(holes)
+                holes.append((n, "" if depth is None else "  " * depth + "  "))
+            m["children"] = mark(n.get("children", []), 0 if depth is None else depth + 1)
+            out.append(m)
+        return out
+    marked = mark(kids, None)
+    if not holes:
+        return None
+    links = post not in ctx.keep_md
+    tmpl = render(post, title, marked, ctx, root_src).body
+    olds = [studio_text((n.get("title") or "").strip(), links) for n, _ in holes]
+    filled = re.sub(r"\x00(\d+)\x00", lambda m: olds[int(m.group(1))].replace("\n", "\n" + holes[int(m.group(1))][1]), tmpl)
+    if filled != render(post, title, kids, ctx, root_src).body:
+        return None                       # template doesn't reproduce the current render: don't guess
+    parts = re.split(r"\x00(\d+)\x00", tmpl)
+    pat = "".join(re.escape(x) if i % 2 == 0 else "([\\s\\S]*?)" for i, x in enumerate(parts))
+    m = re.fullmatch(pat, (new_md or "").rstrip("\n") + "\n")
+    if not m:
+        return None
+    edits, new_titles = [], {}
+    for i, (n, ind) in enumerate(holes):
+        g = m.group(i + 1)
+        if g.count("\n") != olds[i].count("\n") or (ind and g.count("\n" + ind) != g.count("\n")):
+            return None
+        g = g.replace("\n" + ind, "\n") if ind else g
+        if g == olds[i]:
+            continue
+        ol, nl = olds[i].split("\n"), g.split("\n")
+        if any(_MARK.match(a).group(1) != _MARK.match(b).group(1) for a, b in zip(ol, nl)):
+            return None
+        if _targets(olds[i]) != _targets(g) or not g.strip():
+            return None
+        nt = logseq_text(g, n.get("title"), links)
+        if studio_text(nt, links) != g:
+            return None
+        edits.append((n["id"], nt))
+        new_titles[n["id"]] = nt
+
+    def swap(nodes):
+        return [dict(n, title=new_titles.get(n.get("id"), n.get("title")), children=swap(n.get("children", [])))
+                for n in nodes]
+    if not same_text(new_md, render(post, title, swap(kids), ctx, root_src).body):
+        return None
+    return edits
+
+
+def pull_words(st, b, rec, item, items=None, ps=None):
+    """Structured post edited in Studio: apply word-only paragraph edits to the matching Logseq blocks.
+    -> True when handled (applied, or nothing to apply), False when the edit needs a human."""
+    ps = ps or posts()
+    if b not in ps:
+        return False
+    tr, ctx = context(st, ps, {i: it.get("status") for i, it in (items or {}).items()}, items)
+    edits = word_edits(b, ps[b]["title"], tr.get(b, []), ctx, strip_backlinks(item.get("contentMd")), ps[b].get("src"))
+    if edits is None:
+        return False
+    if DRY:
+        print("would apply Studio word edits to blocks %s of post %d" % ([e[0] for e in edits], b))
+        return True
+    done = []
+    try:
+        for nid, text in edits:
+            L("upsert", "block", "--id", str(nid), "--content", text)
+            done.append(nid)
+    finally:
+        if done and len(done) < len(edits):
+            rec["hash"] = canon_hash(st, b, ps)  # Logseq holds part of it now: next run continues, no false conflict
+    rec.update(studio_hash=sshash(item.get("contentMd")), revision=item.get("revision"))
+    rec["hash"] = canon_hash(st, b, ps)
+    rec.pop("body_hash", None)
+    for k in ("conflict", "studio_notice"):
+        rec.pop(k, None)
+    say(st, "Studio edit synced into Logseq block %d (%s): %d paragraph block(s) updated (%s)." % (
+        b, rec["id"], len(edits), ", ".join(str(e[0]) for e in edits) or "none"))
+    return True
+
+
+def pull_update(st, b, rec, item, cur_hash=None, items=None, ps=None):
     sh_ = sshash(item.get("contentMd"))
     if item.get("status") == "public" and not rec.get("published"):
         rec["published"] = url(item)
@@ -1372,30 +1581,33 @@ def pull_update(st, b, rec, item, cur_hash=None, items=None):
         return
     if rec["studio_hash"] == sh_:
         return
-    if rec.get("structured"):
-        if rec.get("studio_notice") != sh_:
-            say(st, "Block %d (%s) was edited in Studio, but it's built from a Logseq tree (links/embeds/lists), so I "
-                    "don't rewrite Logseq from Studio. Copy the edit into Logseq; the next sync pushes it back." % (b, rec["id"]))
-            rec["studio_notice"] = sh_
-        return
     if cur_hash is not None and cur_hash != rec.get("hash"):
         if rec.get("conflict") != sh_:
             say(st, "Conflict on block %d (%s): changed in both Studio and Logseq. Nothing synced; tell me which "
                     "side wins." % (b, rec["id"]))
             rec["conflict"] = sh_
         return
+    if rec.get("structured"):
+        if pull_words(st, b, rec, item, items, ps):
+            return
+        if rec.get("studio_notice") != sh_:
+            say(st, "Block %d (%s) was edited in Studio, but it's built from a Logseq tree (links/embeds/lists) and the "
+                    "edit is more than word changes inside its paragraphs, so I don't rewrite Logseq from Studio. Copy "
+                    "the edit into Logseq; the next sync pushes it back." % (b, rec["id"]))
+            rec["studio_notice"] = sh_
+        return
     srcs = sources(item)
-    paras, lossy = to_logseq(item.get("contentMd", ""), srcs, link_urls(item.get("contentMd"), items, st))
+    blocks, lossy = to_blocks(item.get("contentMd", ""), srcs, link_urls(item.get("contentMd"), items, st))
     if DRY:
         print("would rewrite block", b, "from Studio", item["id"], "(lossy)" if lossy else "")
         return
-    kids = q('[:find [?c ...] :in $ ?p ?ai :where [?c :block/parent ?p] (not [?c :logseq.property/created-from-property _]) '
-             '(not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
-    for c in kids:
+    for c, _ in body_kids(b):
         L("remove", "block", "--id", str(c))
-    L("upsert", "block", "--id", str(b), "--content", paras[0] if paras else "")
-    write_children(b, paras[1:])
-    rec.update(studio_hash=sh_, lossy=lossy, revision=item.get("revision"))   # recomputed: not sticky
+    L("upsert", "block", "--id", str(b), "--content", blocks[0][0] if blocks else "")
+    had = BSRC and q('[:find ?v . :in $ ?b :where [?b :%s ?x] [?x :block/title ?v]]' % BSRC, "[%d]" % b)
+    set_root_src(b, blocks[0][1] if blocks else None, had)
+    write_children(b, blocks[1:])
+    rec.update(studio_hash=sh_, lossy=lossy, revision=item.get("revision"), quotes=quote_map(blocks))   # not sticky
     rec["hash"] = canon_hash(st, b)
     rec.pop("body_hash", None)
     rec.pop("conflict", None)
@@ -1421,7 +1633,7 @@ def pull(st, items=None):
                 if rec.get("studio_hash") and rec["studio_hash"] != sshash(item.get("contentMd")):
                     ps = ps or posts()
                     cur = canon_hash(st, b, ps)
-                pull_update(st, b, rec, item, cur, items)
+                pull_update(st, b, rec, item, cur, items, ps)
             else:
                 if b:   # block deleted in Logseq: forget the stale record, re-pull
                     st["posts"].pop(str(b), None)
