@@ -23,43 +23,65 @@ Studio owns ids, versions, feeds and mentions.
   (`PATCH /items/{id}` with `expectedRevision`).
 - **Publish on your say-so only.** You can tick the block's `publish` checkbox, or reply `/publish` to the
   Telegram preview. The script then calls `POST /items/{id}/publish` and writes `blyg-url` back onto the block.
-  Nothing ever publishes on its own.
+  Nothing goes public for the first time on its own (after that, see publish modes and backlinks).
 - **Studio -> Logseq pull (two-way).** If you write or edit a post in Studio, it shows up as a `#BlygPost` block on
   the journal day it was created, with its `blyg-id`, its URL and a note naming what it replies to or quotes.
   Studio edits rewrite the Logseq copy as long as you haven't also edited it there. An edit on both sides produces
   one conflict notice and nothing gets overwritten.
 - **Telegram capture.** `blyg-publish.py capture <text>` creates a new `#BlygPost` journal block and a draft, and
   posts a preview. This is used from a Telegram "Blyg drafts" topic.
-- **Privacy guard.** It refuses any post whose text contains `[[page links]]` or `((block refs))`, because a link's
-  text can leak private page titles. It tells you why in the preview topic.
-- **Published posts are never revised silently.** A revision needs a change note, so the script posts one notice
-  and waits for you.
+- **Nested outlines.** Children of a child block become a nested markdown list under it; a `## Heading` child
+  is a heading and its children are its list.
+- **Post links.** An embed of another `#BlygPost` block, or a `[[ref]]` to one, becomes a blyg link
+  `[[<blyg-id> | <post title>]]`. Until the target is public its title is plain text; when it goes public the
+  referrer is republished with the note `Linked: <title>`.
+- **Link review gate (privacy guard).** A `[[ref]]` to anything that is *not* a `#BlygPost` holds the post. You get
+  one question (in the graph and in Telegram) per post + target, with three answers that stick:
+  `placeholder` (a small placeholder post is created, linked, and published with the referrer), `text` (the
+  target's title as plain text) or `remove` (drop the link text). Answer in a reply block under the question or
+  with `blyg-publish.py link <post> <target> placeholder|text|remove`. Unresolvable `[[...]]` is refused.
+- **Backlinks.** Each post ends with a generated `## Linked from` section listing the public posts that link to
+  it. It is added at push time only: stripped on pull and left out of content hashes. A backlink-only change on a
+  public post is published automatically with the note `Linked from: <title>`, starting from the live text so
+  unpublished edits never ride along.
+- **Publish modes** (`publish-mode` on the block, plus a `hold` checkbox), for edits after a post is public:
+  - `manual` (default): one notice, nothing revised.
+  - `staged`: the edit is PATCHed onto the public item, which Studio keeps as unpublished changes. You get a review
+    message with a word diff against the live version and a proposed change note. Release with `/publish`
+    (`blyg-publish.py publish <id> [--note '...']`) or by ticking `publish-changes` on the block.
+  - `living`: once the text has been stable for 10 minutes it is republished with a deterministic note
+    (`Added: <new linked posts>`, `Edited: <sections>`, or `Updated`). `hold` turns a living post into staged.
+- **Series hubs.** A post with `series` = a hub post block and `post-kind` (`Dev log` / `Module`) is, once public,
+  embedded under the hub's matching heading (`series_headings` in config), added to a hopper
+  (`series_hoppers`), and the heading's `Coming soon.` line is dropped. A living hub then republishes itself.
 
 ## What we're building next (the point of the project)
 
-At the moment links are refused. The main feature still to refine is **working *with* Logseq page and block links**:
+Done (2026-12): links between shared notes become blyg links (embeds and refs), links to private notes go through
+a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
+Still open:
 
-1. **Links between shared notes become blyg links.** If a `[[page]]` or `((block))` is itself shared as a blyg
-   post, the link is rewritten to that post (a Blygger link, which sends a quiet notice) and isn't refused.
-   Links to private pages are still refused, or reduced to plain text if you choose.
-2. **Embeds and refs become transclusions.** `{{embed ((block))}}` or a block ref to a shared block becomes
-   `![[blyg-id]]`, which quotes it by reference at a specific version. The network of quotes on the blyg then
-   mirrors the network in the graph.
-3. **Pages as posts.** A whole page (tagged or listed) becomes a thread, and its child blocks become fragments
+1. **Transclusions.** An embed could become `![[blyg-id]]` (quote by reference at a version) instead of a link.
+   Kept as links for now: quotes must sit alone on a line, only work in threads and embed the whole post.
+2. **Pages as posts.** A whole page (tagged or listed) becomes a thread, and its child blocks become fragments
    that the thread quotes in order. This is the "outline = thread of quoted fragments" mapping.
-4. **Living posts.** Some shared pages keep changing in Logseq. Each meaningful change becomes a new blyg version
-   with a change note, which you write or the agent drafts (`noteGenerated: true`) and you approve. You can pin
-   the versions that settle ([change-note design](docs/research/2026-11-20-blyg-changelogs.md)).
-5. **Keeping the mapping intact.** Block UUID <-> blyg id is stored on the block (`blyg-id`) and in the state
+3. **Agent-drafted change notes.** Today's notes are deterministic (`Added:` / `Edited:` / `Updated`). An agent
+   could draft better ones (`noteGenerated: true`) for you to approve, and pin the versions that settle
+   ([change-note design](docs/research/2026-11-20-blyg-changelogs.md)).
+4. **Keeping the mapping intact.** Block UUID <-> blyg id is stored on the block (`blyg-id`) and in the state
    file. Renames, moves and deletions in Logseq must not break links that are already published (no automatic
    withdrawal, following goddinpotty's rule).
+5. **Studio edits to structured posts.** Posts built from links, embeds or nested lists are not rewritten from
+   Studio edits (you get a notice); a round trip back into the tree isn't built.
 
 The design notes and prior-art survey are in [`docs/research/`](docs/research/).
 
 ## Files
 
-- `blyg-publish.py`: the sync. `sync` (the default, run by cron), `pull`, `publish <blyg-id|block-id>`,
-  `capture <text>`, `--dry-run`.
+- `blyg-publish.py`: the sync. `sync` (the default, run by cron), `pull`, `publish <blyg-id|block-id> [--note ..]`,
+  `link <post> <target> placeholder|text|remove`, `capture <text>`, `--dry-run`. Env `BLYG_QUIET=1` (print only),
+  `BLYG_ONLY=<block,...>` (limit a run to some posts, for testing).
+- `tests/test_sync.py`: offline unit tests (render, backlinks, modes, link gate) against a fake Studio.
 - `blyg_api.py`: a tiny Studio REST client (`python3 blyg_api.py GET /items`).
 - `config.example.json`: copy it to `config.json` and fill it in.
 - `docs/research/`: the survey of note-app blyg clients, Telegram capture, change notes, blyg-atlas, and the
@@ -79,8 +101,11 @@ Requirements:
 
 Steps:
 1. Create the tag `BlygPost` and the properties `publish` (checkbox), `blyg-id`, `blyg-url` and an ack
-   property in your graph. Put the tag's db id and the full property idents (`user.property/<name>-<suffix>`)
-   into `config.json`.
+   property in your graph. For links and modes also: `publish-mode` (choice manual/staged/living), `hold` and
+   `publish-changes` (checkboxes), `series` (node), `post-kind` (choice Dev log/Module/Hub), `related` (node, many).
+   Put the tag's db id and the full property idents (`user.property/<name>-<suffix>`) into `config.json`
+   (`questions.parent` = the block that collects link questions). Config is read from `$BLYG_CONFIG`, then
+   `config.json` next to the script, then `~/.config/logseq-blyg/config.json`.
 2. Run `python3 blyg-publish.py --dry-run` and check what it would do.
 3. Add it to cron: `*/5 * * * * python3 /path/to/blyg-publish.py >> ~/logseq-blyg.log 2>&1`.
 
@@ -88,7 +113,7 @@ The ids are graph-specific db ids for now. Looking them up by name is on the lis
 
 ## Status / honesty notes
 
-- Blocks only so far. Page posts, link rewriting and transclusion are not built yet (see above).
+- Blocks only so far. Page posts and transclusion are not built yet (see above).
 - The script is single-file and talks to one graph and one blyg.
 - The agent layer (drafting change notes, routing `/publish` from Telegram) is
   [Hermes Agent](https://github.com/NousResearch/hermes-agent). The sync script itself uses no LLM.
