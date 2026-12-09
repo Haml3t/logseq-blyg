@@ -8,11 +8,16 @@ Logseq side: a block tagged #BlygPost becomes a Studio DRAFT. Rendering (v2, 202
 - a [[ref]] / ((ref)) to another #BlygPost becomes a blyg link `[[<blyg-id> | <post title>]]` once that post is
   public; until then its title is plain text and the link is 'pending' (it turns into a link, and the referrer is
   republished, when the target goes public).
-- a native EMBED ({{embed ((uuid))}}) of another #BlygPost becomes a TRANSCLUSION `![[<blyg-id> | <post title>]]`
-  on its own paragraph (inside a list it ends the list there; the list resumes after it) once that post is public.
-  Until then it renders exactly like a pending link (plain title, same place); the referrer is republished
+- a native EMBED ({{embed ((uuid))}}) of another #BlygPost becomes a QUOTE on its own paragraph (inside a list it
+  ends the list there; the list resumes after it) once that post is public: a PASSAGE quote of the post's live body
+  without its generated 'Linked from' section (title line included): `![[<blyg-id> | <title>]]` followed by `> `
+  lines, one per block of Studio's plain-text projection of the live version (Studio matches a passage by that
+  plain text and publishes it as plain paragraphs, so lists/headings/link anchors inside show as plain text). If the
+  live body has a formula or itself quotes other posts (a passage would flatten them), it stays a whole-post
+  transclusion `![[<blyg-id> | <title>]]` (with that post's 'Linked from'), with one notice. Until the target is
+  public it renders exactly like a pending link (plain title, same place); the referrer is republished
   ('Quoted: <title>') when the target goes public. Studio resolves quotes in threads only and pins the target's
-  version at the referrer's publish; a quoted post that itself quotes others shows them nested.
+  version at the referrer's publish.
   A native EMBED of a NON-post block INLINES that block and its whole subtree at that spot, rendered exactly as if
   those blocks were the post's own children there (same headings/lists/nesting; the embed block's own children
   follow the embedded ones; a `heading` property on the embed block makes the inlined block a heading, so a section
@@ -22,6 +27,13 @@ Logseq side: a block tagged #BlygPost becomes a Studio DRAFT. Rendering (v2, 202
   property-value blocks in it are skipped; a cycle or more than `embed_depth` (config, default 8) nested inline
   embeds refuses the post. The inlined text is part of the canon, so editing the source blocks updates the post
   (drafts, staged, living). A Studio edit inside an inlined region can't be mapped back: one notice (structured).
+  EXCEPT when the embedded block lives inside ANOTHER post (a descendant of a #BlygPost block, or any block of a
+  page post) that is PUBLIC: then it renders as a passage quote of that post holding exactly the block's text and
+  subtree as that post renders it (computed with Studio's own renderer, POST /preview, and found in the post's live
+  version; else it stays inlined, with one notice). The canon is the same either way; on a public referrer the
+  switch inline <-> passage goes through its publish-mode like an edit (staged -> staged + review), never live
+  on its own. State flag `whole_quotes: true` on a record = temporary hold: that post keeps the pre-passage
+  rendering (whole-post quotes, inlining), e.g. a public post whose text must not change until its owner agrees.
   Embeds of pages (and refs [[...]]/((...)) to non-post blocks) still go through the link review gate. A state record with
   `legacy_embeds: true` keeps rendering its embeds as links (escape hatch for a public post whose text must not
   change; no record needed it at the switch, since the only post embeds were the hub's, migrated to ref blocks).
@@ -69,9 +81,15 @@ hub's matching heading (config series_headings) as a REF block `[[uuid]]` (= a l
 (config series_hoppers), and the 'Coming soon.' child of that heading is removed. A living hub then republishes
 itself ('Added: <title>'). Per hub, config series_hubs {"<hub>": {"headings": {"Module": ""}, "transclude": true}}
 overrides the heading per kind ("" = directly under the hub block) and adds a native EMBED instead (= transclusion).
-Structured posts (links/embeds/nesting): a Studio edit that only changes words inside paragraphs/list items that map
-1:1 to plain Logseq leaf blocks is applied to those blocks; anything else (links, embeds, list structure, block count,
-the title) gets one notice instead. Both sides edited -> one conflict notice, nothing written.
+Structured posts (links/embeds/nesting, page posts): a Studio edit that only changes words inside paragraphs/list
+items that map 1:1 to plain Logseq leaf blocks is applied to those blocks. Anything bigger goes to the STRUCTURAL
+PULL: the render's paragraphs/list items (units, each tied to one block) are aligned with Studio's (exact runs, then
+the most similar pairs); changed text -> that block is updated (links are anchors: same target required, a new label
+-> labeled ref `[label]([[x]])`, a pending link's plain title must stay); a new paragraph/item -> a new block at that
+spot; a removed one -> SOFT delete: the block (with its subtree) moves under 'Removed in Studio (<date>)' (tagged
+#NoBlyg + #AI-GENERATED) at the end of the post, never deleted; a changed nesting -> blocks move. The plan is applied
+only if the simulated tree renders exactly to Studio's text. Edits inside inlined or quoted text, new quotes, links
+to unknown items, a page post's title -> one notice. Both sides edited -> one conflict notice, nothing written.
 Round trip (2026-12-09): the pull's escapes (`#word`, `[[`, `((` get a zero-width space) are undone on push; Studio
 links `[[id | label]]` live in Logseq as `[label](<item url>)` and go back as `[[id | label]]`; a quote paragraph
 keeps its Studio markdown in the hidden `blyg-src` property and goes back verbatim unless its Logseq text was edited
@@ -349,15 +367,70 @@ def label(title):
     return t
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# PASSAGE QUOTES (pure). Studio (worker.js src/transclusion.ts) matches a passage quote by PLAIN TEXT: the quoted
+# `>` lines are rendered to HTML, cut into blocks at </p>, </li>, </h1-6>, </blockquote>, <br>..., tags dropped,
+# entities decoded, whitespace collapsed, empty blocks dropped, blocks joined by '\n'; that string must occur in the
+# same projection of the target version's stored HTML. It is published as plain text, one <p> per block (so lists,
+# headings and link anchors inside a passage show as plain paragraphs). A passage can't touch a formula.
+_BLOCK_BOUNDARY = re.compile(r"</(?:p|h[1-6]|li|blockquote|pre|div|tr|section|article)>|<br\s*/?>", re.I)
+_SCRIPTS = re.compile(r"<(script|style)\b[^>]*>[\s\S]*?</\1\s*>", re.I)
+
+
+def _decode_entities(s):
+    for a, b in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&#39;", "'"), ("&apos;", "'"), ("&nbsp;", " "),
+                 ("&hellip;", "\u2026"), ("&mdash;", "\u2014"), ("&ndash;", "\u2013"), ("&ldquo;", '"'),
+                 ("&rdquo;", '"'), ("&lsquo;", "'"), ("&rsquo;", "'"), ("&amp;", "&")):
+        s = s.replace(a, b)
+    return s
+
+
+def selection_text(html):
+    """Port of Studio's selectionText(): the plain-text projection passages are matched against."""
+    t = _decode_entities(re.sub(r"<[^>]+>", "", _BLOCK_BOUNDARY.sub("\0", _SCRIPTS.sub(" ", html or ""))))
+    return "\n".join(x for x in (re.sub(r"\s+", " ", seg).strip() for seg in t.split("\0")) if x)
+
+
+def body_html(html):
+    """A post's stored HTML without the generated '## Linked from' section (always last)."""
+    i = (html or "").rfind("<h2>%s</h2>" % BACKLINK_HEAD[3:])
+    return html[:i] if i >= 0 else (html or "")
+
+
+_QESC = re.compile(r"([\\`*_\[\]<>!~|$&{}])")
+
+
+def quote_md(sel):
+    """Selection text -> the `>` lines of a passage quote (one block per line, blank `>` lines between, like
+    Studio's own quoteLines()). Markdown-active characters are backslash-escaped so the lines render back to
+    exactly `sel` (the sync checks that through Studio's /preview in e2e)."""
+    out = []
+    for ln in sel.split("\n"):
+        t = _QESC.sub(r"\\\1", ln)
+        t = re.sub(r"^(#|[-+=])", r"\\\1", t)                 # heading / list / thematic-break / setext starts
+        t = re.sub(r"^(\d+)([.)])", r"\1\\\2", t)               # ordered-list start
+        out.append("> " + t)
+    return "\n>\n".join(out)
+
+
+def passage_body(bid, title, sel):
+    return "![[%s | %s]]\n%s" % (bid, label(title), quote_md(sel))
+
+
 class Ctx:
     """What the renderer needs to know about the graph + Studio.
     posts: {block: {"title", "bid"}}; status: {blyg-id: 'public'|'draft'|...}; ents: {uuid or lowercased title:
     (db id, title)} for refs; titles: {db id: title}; decisions: {(post, target): {"decision", "placeholder"}};
     tag_ids: inline #tags to drop (the post tag itself); blocks: {db id: node} for every non-post block an embed may
-    inline (node = {id, title, heading, link, skip, children})."""
+    inline (node = {id, title, heading, link, skip, children}).
+    contain: {block id: post} for every block inside a post's tree (a page post's blocks too); passages:
+    {(post, None|block): selection text} for public targets whose embed renders as a passage quote (None = the
+    post's whole body minus 'Linked from'); why: {(post, None|block): reason} when it can't; whole_quotes: posts
+    (state `whole_quotes`, a temporary hold) that keep the pre-passage rendering (whole-post quotes, inlining)."""
 
     def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=(), keep_md=(),
-                 quotes=None, legacy_embeds=(), blocks=None, page_posts=None):
+                 quotes=None, legacy_embeds=(), blocks=None, page_posts=None, contain=None, passages=None, why=None,
+                 whole_quotes=()):
         self.posts, self.status = posts or {}, status or {}
         self.ents, self.titles = ents or {}, titles or {}
         self.decisions, self.tag_ids = decisions or {}, set(tag_ids)
@@ -366,6 +439,14 @@ class Ctx:
         self.legacy_embeds = set(legacy_embeds)   # posts (state `legacy_embeds`) whose embeds still render as links
         self.blocks = blocks or {}      # non-post blocks by db id (with children): native embeds of these inline
         self.page_posts = page_posts or {}   # {page id: [post blocks on it]}: a ref to a stub post's page = that post
+        self.contain = contain or {}
+        self.passages = passages or {}
+        self.why = why or {}
+        self.whole_quotes = set(whole_quotes)
+
+    def public(self, post):
+        bid = (self.posts.get(post) or {}).get("bid")
+        return bool(bid) and self.status.get(bid) == "public"
 
 
 class Render:
@@ -377,6 +458,10 @@ class Render:
         self.inlined = []               # non-post blocks whose subtree was inlined by a native embed
         self.excluded = []              # [(block id, first 50 chars, reason)] left out (AI note / #NoBlyg / backstop)
         self.nblocks = 0                # blocks rendered (root + every non-excluded block, inlined ones included)
+        self.passages = []              # posts quoted by passage because a block inside them is embedded (A2)
+        self.notes = []                 # embeds that fell back to inlining / whole quotes, and why
+        self.units = []                 # rendered paragraphs/list items in order (structural pull), see _unit()
+        self.frags = {}                 # {block id: markdown of that block + subtree as rendered here, dedented}
 
 
 def _post_link(r, target, ctx, canon_parts, body_parts, lab=None):
@@ -397,16 +482,23 @@ def _post_link(r, target, ctx, canon_parts, body_parts, lab=None):
             r.pending.append(target)
 
 
-def _post_quote(r, target, ctx, canon_parts, body_parts):
-    """A native embed of a post: transclusion `![[id | label]]` once public; until then the same plain title a
-    pending link shows. -> True when it rendered as a live transclusion."""
+def _post_quote(r, target, ctx, canon_parts, body_parts, post=None):
+    """A native embed of a post: once public, a PASSAGE quote of the target's body without its generated 'Linked
+    from' section (title line included) when ctx.passages has it, else a whole-post transclusion `![[id | label]]`;
+    until then the same plain title a pending link shows. -> True when it rendered as a live quote."""
     p = ctx.posts[target]
     bid = p.get("bid")
     canon_parts.append("[[quote:%d]]" % target)
     if target not in r.links:
         r.links.append(target)
     if bid and ctx.status.get(bid) == "public":
-        body_parts.append("![[%s | %s]]" % (bid, label(p["title"])))
+        sel = None if post in ctx.whole_quotes else ctx.passages.get((target, None))
+        if sel:
+            body_parts.append(passage_body(bid, p["title"], sel))
+        else:
+            body_parts.append("![[%s | %s]]" % (bid, label(p["title"])))
+            if post not in ctx.whole_quotes and (target, None) in ctx.why:
+                r.notes.append("embed of post %d quotes the whole post: %s" % (target, ctx.why[(target, None)]))
         if target not in r.live:
             r.live.append(target)
         return True
@@ -500,7 +592,10 @@ def _excl(r, n):
 def _expand(r, post, nodes, ctx, path, depth):
     """Inline native embeds of NON-post blocks: the embed node becomes a copy of the embedded block whose children
     are the embedded block's subtree followed by the embed node's own children, exactly as if they had been written
-    there. Recurses into the inlined subtree (path = embedded ids on this chain: cycle guard; depth cap)."""
+    there (`nsub` = how many leading children came from the embedded block; `embed_id` = the embed block). Recurses
+    into the inlined subtree (path = embedded ids on this chain: cycle guard; depth cap).
+    A2: when the embedded block lives inside ANOTHER post that is public (ctx.contain) and ctx.passages has its
+    text, the copy carries `pq` = (that post, selection) and renders as a passage quote of that post instead."""
     out = []
     for n in nodes:
         lk = n.get("link")
@@ -526,15 +621,28 @@ def _expand(r, post, nodes, ctx, path, depth):
             continue
         # the embed block's own `heading` property styles the inlined block (the source block stays untouched)
         v = {"id": t.get("id", lk), "title": t.get("title") or "", "heading": n.get("heading") or t.get("heading"),
-             "link": t.get("link"),
+             "link": t.get("link"), "embed_id": n.get("id"),
              "skip": False, "inline": True, "children": list(t.get("children", []))}
         if v["link"]:                     # embed of an embed: resolve the chain one level further
             got = _expand(r, post, [v], ctx, path | {lk}, depth + 1)
             if got:
-                got[-1] = dict(got[-1], children=got[-1].get("children", []) + own)
+                last = got[-1]
+                got[-1] = dict(last, children=last.get("children", []) + own,
+                               nsub=last.get("nsub", len(last.get("children", []))) if last.get("inline") else 0)
+                if not last.get("inline"):
+                    got[-1]["embed_id"] = n.get("id")
             out.extend(got)
             continue
-        v["children"] = _expand(r, post, v["children"], ctx, path | {lk}, depth + 1) + own
+        T = ctx.contain.get(lk)
+        if T is not None and T != post and T in ctx.posts and ctx.public(T) and post not in ctx.whole_quotes:
+            sel = ctx.passages.get((T, lk))
+            if sel:
+                v["pq"] = (T, sel)
+            else:
+                r.notes.append("embedded block %d is inlined, not quoted from post %d: %s"
+                               % (lk, T, ctx.why.get((T, lk), "passage unavailable")))
+        sub = _expand(r, post, v["children"], ctx, path | {lk}, depth + 1)
+        v["children"], v["nsub"] = sub + own, len(sub)
         out.append(v)
     return out
 
@@ -544,7 +652,7 @@ def _node_text(r, post, n, ctx):
     if n.get("link"):
         canon, body = [], []
         if n["link"] in ctx.posts and post not in ctx.legacy_embeds:
-            _post_quote(r, n["link"], ctx, canon, body)
+            _post_quote(r, n["link"], ctx, canon, body, post)
         else:
             _target(r, post, n["link"], ctx.titles.get(n["link"], ""), ctx, canon, body)
         return "".join(canon), "".join(body)
@@ -554,6 +662,17 @@ def _node_text(r, post, n, ctx):
     return c, b
 
 
+def _pq_body(r, n, ctx):
+    """A2: the passage quote replacing an inlined block (n['pq'] = (post, selection))."""
+    T, sel = n["pq"]
+    if T not in r.passages:
+        r.passages.append(T)
+    for lst in (r.links, r.live):
+        if T not in lst:
+            lst.append(T)
+    return passage_body(ctx.posts[T]["bid"], ctx.posts[T]["title"], sel)
+
+
 def _heading(n, text):
     h = n.get("heading")
     if text and isinstance(h, int) and h > 0 and not re.match(r"^#{1,6} ", text):
@@ -561,7 +680,22 @@ def _heading(n, text):
     return text
 
 
-def _list(r, post, kids, ctx, depth, cout, bout):
+def _unit(r, kind, n, depth, text, inl):
+    """One rendered paragraph / list item, for the structural pull: kind title|para|item|quote, depth (-1 = a
+    paragraph at the post's top level, else list depth), node, tid = the block that sits in the post's tree (the
+    embed block for inlined/quoted content), inl = 'top' (an inlined embed's own block) | 'in' (inside it) | None."""
+    r.units.append({"kind": kind, "depth": depth, "text": text, "node": n, "tid": n.get("embed_id") or n.get("id"),
+                    "inl": inl})
+
+
+def _split_kids(k):
+    """-> (children that came from an inlined/quoted embed, the embed block's own children)."""
+    kids = k.get("children", [])
+    ns = k.get("nsub", len(kids)) if k.get("inline") else len(kids)
+    return kids[:ns], kids[ns:]
+
+
+def _list(r, post, kids, ctx, depth, cout, bout, region=False):
     for k in kids:
         if k.get("skip"):
             _excl(r, k)
@@ -569,13 +703,27 @@ def _list(r, post, kids, ctx, depth, cout, bout):
         r.nblocks += 1
         c, b = _node_text(r, post, k, ctx)
         ind = "  " * depth
+        start = len(bout)
         if c:
             cout.append(ind + "- " + c.replace("\n", "\n" + ind + "  "))
-        if b and k.get("link") in ctx.posts and post not in ctx.legacy_embeds and b.startswith("![["):
+        pq = k.get("pq")
+        if pq:
+            b = _pq_body(r, k, ctx)
+        inl = "in" if region else ("top" if k.get("inline") and not pq else None)
+        if b and b.startswith("![[") and (pq or (k.get("link") in ctx.posts and post not in ctx.legacy_embeds)):
             bout.append(("para", b))      # a transclusion must sit on its own line: it breaks the list
+            _unit(r, "quote", k, depth, b, inl)
         elif b:
             bout.append(ind + "- " + b.replace("\n", "\n" + ind + "  "))
-        _list(r, post, k.get("children", []), ctx, depth + 1, cout, bout)
+            _unit(r, "item", k, depth, b, inl)
+        sub, own = _split_kids(k)
+        if pq:                            # the quoted subtree counts for the canon only
+            _list(Render(), post, sub, ctx, depth + 1, cout, [], True)
+        else:
+            _list(r, post, sub, ctx, depth + 1, cout, bout, region or bool(k.get("inline")))
+        _list(r, post, own, ctx, depth + 1, cout, bout, region)
+        if k.get("id") is not None:
+            r.frags[k["id"]] = _join_list([x if isinstance(x, tuple) else x[len(ind):] for x in bout[start:]])
 
 
 def _join_list(lines):
@@ -599,13 +747,14 @@ def render(post, title, children, ctx, root_src=None):
     (src = blyg-src of a quote paragraph, root_src the same for the root block).
     -> Render: canon (status-independent text = what the author wrote; its hash is the Logseq-edit signal),
     body (markdown sent to Studio, without the backlink section), links/live/pending (post block ids),
-    gate [(target id, title)], problems."""
+    gate [(target id, title)], problems, units (for the structural pull), frags (per-block markdown)."""
     r = Render()
     if ctx.blocks:
         children = _expand(r, post, children, ctx, frozenset([post]), 0)
     c0, b0 = conv(r, post, title.strip(), ctx)
     if root_src:
         c0, b0 = _quote(r, post, {"src": root_src, "id": post}, title, c0, ctx)
+    _unit(r, "title", {"id": post, "title": title, "src": root_src}, -1, b0, None)
     cparas, bparas = [c0], [b0]
     r.nblocks = 1
     for ch in children:
@@ -614,18 +763,31 @@ def render(post, title, children, ctx, root_src=None):
             continue
         r.nkids += 1
         r.nblocks += 1
-        if ch.get("link") or any(not k.get("skip") for k in ch.get("children", [])):
+        if ch.get("link") or ch.get("inline") or any(not k.get("skip") for k in ch.get("children", [])):
             r.nested = True
         c, b = _node_text(r, post, ch, ctx)
         c = _heading(ch, c)
+        pq = ch.get("pq")
+        if pq:
+            b = _pq_body(r, ch, ctx)
         if not b.startswith("![["):           # no heading marks on a transclusion line
             b = _heading(ch, b)
+        if b:
+            _unit(r, "quote" if b.startswith("![[") else "para", ch, -1, b,
+                  "top" if ch.get("inline") and not pq else None)
         cl, bl = [], []
-        _list(r, post, ch.get("children", []), ctx, 0, cl, bl)
+        sub, own = _split_kids(ch)
+        if pq:
+            _list(Render(), post, sub, ctx, 0, cl, [], True)
+        else:
+            _list(r, post, sub, ctx, 0, cl, bl, bool(ch.get("inline")))
+        _list(r, post, own, ctx, 0, cl, bl, False)
         if c or cl:
             cparas.append("\n\n".join(x for x in [c, "\n".join(cl)] if x))
         if b or bl:
             bparas.append("\n\n".join(x for x in [b, _join_list(bl)] if x))
+            if ch.get("id") is not None:
+                r.frags[ch["id"]] = bparas[-1]
     if r.inlined:
         r.nested = True                   # inlined text maps to blocks outside the post: structured for the pull
     r.canon = "\n\n".join(p for p in cparas if p) + "\n"
@@ -1141,10 +1303,110 @@ def context(st, ps, status, items=None):
     for b, p in ps.items():
         if p.get("page") and p["page"] != b:
             pp.setdefault(p["page"], []).append(b)
+    whole = {b for b in ps if (st["posts"].get(str(b)) or {}).get("whole_quotes")}
     ctx = Ctx(posts={b: {"title": p["title"], "bid": bids[b]} for b, p in ps.items()},
               status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep, quotes=quotes,
-              legacy_embeds=legacy, blocks=blocks, page_posts=pp)
+              legacy_embeds=legacy, blocks=blocks, page_posts=pp, contain=containment(tr), whole_quotes=whole)
+    find_passages(tr, ps, ctx, items)
     return tr, ctx
+
+
+def containment(tr):
+    """{block id: post} for every block in a post's tree (nested posts stop the walk: their blocks are theirs)."""
+    out = {}
+
+    def walk(b, nodes):
+        for n in nodes:
+            if n.get("id") in tr:
+                continue
+            out.setdefault(n["id"], b)
+            walk(b, n.get("children", []))
+    for b, kids in tr.items():
+        walk(b, kids)
+    return out
+
+
+_LIVE = {}      # blyg id -> (version, stored HTML of the live version); per process
+_PREVIEW = {}   # markdown -> (html, errors) from Studio's /preview; per process
+
+
+def live_html(bid, version=None):
+    """Stored HTML of an item's LIVE version (what a quote of it is matched against)."""
+    got = _LIVE.get(bid)
+    if got and (version is None or got[0] == version):
+        return got[1]
+    it = get_item(bid)
+    pub = it.get("published") if isinstance(it.get("published"), dict) else {}
+    _LIVE[bid] = (pub.get("version", it.get("version")), pub.get("contentHtml") or "")
+    return _LIVE[bid][1]
+
+
+def preview_html(md):
+    """Studio's own rendering of `md` (POST /preview, read-only): -> (html, errors)."""
+    if md not in _PREVIEW:
+        s, r = call("POST", "/preview", {"contentMd": md, "kind": "thread"})
+        if s != 200:
+            raise RuntimeError("POST /preview: %s %s" % (s, str(r)[:200]))
+        _PREVIEW[md] = (r.get("html") or "", r.get("errors") or [])
+    return _PREVIEW[md]
+
+
+def find_passages(tr, ps, ctx, items=None):
+    """Fill ctx.passages / ctx.why for every native embed whose target is PUBLIC:
+    A1 embed of a post -> the post's live body (title line included) minus 'Linked from', unless that body has a
+       formula or quotes other posts (a passage would flatten them) -> whole-post quote;
+    A2 embed of a block inside a post -> the block + subtree as that post renders it (Studio's own rendering via
+       /preview), found in the post's live version; else the block is inlined (reason in ctx.why)."""
+    need1, need2 = set(), set()
+
+    def scan(nodes):
+        for n in nodes:
+            lk = n.get("link")
+            if lk in ctx.posts:
+                need1.add(lk)
+            elif lk in ctx.contain and ctx.contain[lk] in ctx.posts:
+                need2.add((ctx.contain[lk], lk))
+            scan(n.get("children", []))
+    for kids in tr.values():
+        scan(kids)
+    for n in ctx.blocks.values():
+        scan([n])
+    ver = {i: it.get("version") for i, it in (items or {}).items()}
+    for t in sorted(need1):
+        if not ctx.public(t):
+            continue
+        bid = ctx.posts[t]["bid"]
+        html = body_html(live_html(bid, ver.get(bid)))
+        if "<math" in html:
+            ctx.why[(t, None)] = "its text has a formula, which a passage can't include"
+        elif "blyg-transclusion" in html:
+            ctx.why[(t, None)] = "it quotes other posts, which a passage would flatten to plain text"
+        elif selection_text(html):
+            ctx.passages[(t, None)] = selection_text(html)
+        else:
+            ctx.why[(t, None)] = "empty live text"
+    rendered = {}
+    for t, x in sorted(need2):
+        if not ctx.public(t):
+            continue
+        if t not in rendered:
+            rendered[t] = render(t, ps[t]["title"], tr.get(t, []), ctx, ps[t].get("src"))
+        frag = rendered[t].frags.get(x)
+        if not frag:
+            ctx.why[(t, x)] = "the block isn't part of that post's text (excluded or empty)"
+            continue
+        html, errs = preview_html(frag)
+        sel = selection_text(html)
+        bid = ctx.posts[t]["bid"]
+        hay = selection_text(body_html(live_html(bid, ver.get(bid))))
+        if "<math" in html:
+            ctx.why[(t, x)] = "the block has a formula, which a passage can't include"
+        elif errs or "blyg-transclusion" in html:
+            ctx.why[(t, x)] = "the block quotes another post, which a passage would flatten"
+        elif not sel or sel not in hay:
+            ctx.why[(t, x)] = "the block's text isn't in the post's live version (unpublished edits?)"
+        else:
+            ctx.passages[(t, x)] = sel
 
 
 def build(st, ps, status, items=None):
@@ -1322,6 +1584,11 @@ def process(st, b, p, r, sect, items, ps):
     h = shash(r.canon)
     section = sect.get(b, "")
     md = join_section(r.body, section)
+    if r.notes and rec.get("embed_notes") != shash("\n".join(r.notes)):
+        say(st, "Block %d (%s): %s." % (b, rec.get("id") or "no draft yet", "; ".join(r.notes)))
+        rec["embed_notes"] = shash("\n".join(r.notes))
+    elif not r.notes:
+        rec.pop("embed_notes", None)
     # recomputed every run (a once-structured post whose tree is flat again may take Studio rewrites again)
     rec["structured"] = bool(r.links or r.nested or p.get("is_page") or
                              any(v.get("post") == b for v in st.get("gate", {}).values()))
@@ -1421,9 +1688,14 @@ def process(st, b, p, r, sect, items, ps):
     mode = p["mode"] if p["mode"] in ("manual", "staged", "living") else "manual"
     if mode == "living" and p["hold"]:
         mode = "staged"
-    if rec.get("hash") == h and not rec.get("staged_hash"):
-        # no author edits since the live version: links that turned live / backlink changes -> auto republish
-        body_changed = rec.get("body_hash") not in (None, shash(r.body))
+    body_changed = rec.get("body_hash") not in (None, shash(r.body))
+    pq_changed = sorted(r.passages) != sorted(rec.get("pq", []))
+    if not body_changed:
+        rec["pq"] = sorted(r.passages)
+    if rec.get("hash") == h and not rec.get("staged_hash") and not (body_changed and pq_changed):
+        # no author edits since the live version: links that turned live / backlink changes -> auto republish.
+        # (An embedded block turning into a passage quote of another post, or back (A2), is NOT automatic: it goes
+        # through the post's mode below like an edit: staged -> staged + review, manual -> notice.)
         if body_changed or section != live_sect:
             ln = live_note(live_body, r.body) or ("Updated links" if body_changed else "")
             note = backlink_note(live_sect, section, ln) if section != live_sect else cap(ln)
@@ -1802,9 +2074,11 @@ def _targets(t):
     return [m.group(1) or m.group(2) for m in _TARGETS.finditer(t or "")]
 
 
-def logseq_text(studio, old_title, links=True):
-    """A Studio paragraph edit -> Logseq block text (inverse of studio_text), reusing the old block's link URLs."""
-    urls = {m.group(3): m.group(2) for m in MDLINK.finditer(old_title or "")}
+def logseq_text(studio, old_title, links=True, more_urls=None):
+    """A Studio paragraph edit -> Logseq block text (inverse of studio_text), reusing the old block's link URLs
+    (more_urls: id -> item URL for links the old text didn't have)."""
+    urls = dict(more_urls or {})
+    urls.update({m.group(3): m.group(2) for m in MDLINK.finditer(old_title or "")})
 
     def rep(m):
         if m.group(0).startswith("!") or not links or m.group(1) not in urls or not m.group(2):
@@ -1874,6 +2148,304 @@ def word_edits(post, title, kids, ctx, new_md, root_src=None):
     return edits
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# STRUCTURAL PULL (pure planning): a Studio edit of a post built from a Logseq tree -> block operations.
+# The current render is a sequence of units (title, top-level paragraphs, list items, quote paragraphs), each tied
+# to one Logseq block. Studio's markdown is cut into units the same way, the two sequences are aligned (exact runs
+# first, then the most similar pairs inside changed stretches), and the result is checked by rendering the
+# simulated new tree: only a plan whose render equals Studio's text is applied.
+_DIRECTIVE = re.compile(r"^\s*!\[\[\s*[0-9a-z]{20,32}\s*(?:\|[^\n]*)?\]\]\s*$")
+
+
+def md_units(md):
+    """Studio markdown -> [{kind, depth, text}] in the render's own conventions, or None when it doesn't parse
+    as such (odd list indents, a list straight after the title...)."""
+    out = []
+    for i, chunk in enumerate(c for c in re.split(r"\n[ \t]*\n", (md or "").strip("\n")) if c.strip()):
+        lines = chunk.split("\n")
+        if i == 0:
+            out.append({"kind": "title", "depth": -1, "text": chunk.strip()})
+            continue
+        if _DIRECTIVE.match(lines[0]):
+            out.append({"kind": "quote", "depth": -1, "text": chunk.strip()})
+            continue
+        m = re.match(r"^( *)- ", lines[0])
+        if not m:
+            out.append({"kind": "para", "depth": -1, "text": chunk.strip()})
+            continue
+        cur = None
+        for ln in lines:
+            m = re.match(r"^( *)- (.*)$", ln)
+            if m and len(m.group(1)) % 2 == 0 and (cur is None or len(m.group(1)) <= 2 * cur["depth"] + 2):
+                cur = {"kind": "item", "depth": len(m.group(1)) // 2, "text": m.group(2), "ind": m.group(1) + "  "}
+                out.append(cur)
+            elif cur is not None and ln.startswith(cur["ind"]):
+                cur["text"] += "\n" + ln[len(cur["ind"]):]
+            else:
+                return None
+        for u in out:
+            u.pop("ind", None)
+    return out
+
+
+def _words(t):
+    return re.findall(r"\w+", (t or "").lower())
+
+
+def _sim(a, b):
+    """Similarity of two unit texts: max(ratio, share of the shorter text's words found in order in the other)."""
+    wa, wb = _words(a), _words(b)
+    if not wa or not wb:
+        return 1.0 if a.strip() == b.strip() else 0.0
+    sm = difflib.SequenceMatcher(None, wa, wb, autojunk=False)
+    m = sum(x.size for x in sm.get_matching_blocks())
+    return max(sm.ratio(), m / min(len(wa), len(wb)))
+
+
+def _pair(old, new, thr=0.5):
+    """Monotone pairing of two unit lists maximising total similarity (pairs below thr don't count) -> [(i, j)]."""
+    n, m = len(old), len(new)
+    if not n or not m:
+        return []
+    S = [[(_sim(old[i]["text"], new[j]["text"]) if old[i]["kind"] != "quote" and new[j]["kind"] != "quote"
+           and not old[i].get("inl") else 0.0) for j in range(m)] for i in range(n)]
+    D = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            D[i][j] = max(D[i + 1][j], D[i][j + 1], (S[i][j] + D[i + 1][j + 1]) if S[i][j] >= thr else 0.0)
+    out, i, j = [], 0, 0
+    while i < n and j < m:
+        if S[i][j] >= thr and abs(D[i][j] - (S[i][j] + D[i + 1][j + 1])) < 1e-9:
+            out.append((i, j))
+            i, j = i + 1, j + 1
+        elif D[i][j] == D[i + 1][j]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def align_units(old, new):
+    """-> {new index: old index} (title to title), exact runs first, then similar pairs in changed stretches."""
+    key = lambda u: (u["kind"] if u["kind"] != "item" else "item%d" % u["depth"], u["text"])
+    mp = {0: 0}
+    sm = difflib.SequenceMatcher(None, [key(u) for u in old[1:]], [key(u) for u in new[1:]], autojunk=False)
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            for k in range(i2 - i1):
+                mp[j1 + k + 1] = i1 + k + 1
+        elif op == "replace":
+            for a, c in _pair(old[1 + i1:1 + i2], new[1 + j1:1 + j2]):
+                mp[1 + j1 + c] = 1 + i1 + a
+    return mp
+
+
+def rebuild_title(post, node, new_text, ctx, urls=None):
+    """Studio text of one unit -> Logseq title for `node`, keeping its refs as anchors: a live link must come back
+    with the same target (a changed label -> labeled ref `[label]([[x]])`), a pending/plain-title ref's text must be
+    unchanged; the text between anchors is taken from Studio (logseq_text). None when that doesn't round-trip."""
+    old = node.get("title") or ""
+    h = node.get("heading")
+    if isinstance(h, int) and h > 0 and not re.match(r"^#{1,6} ", old):
+        pre = "#" * min(h, 6) + " "
+        if not new_text.startswith(pre):
+            return None
+        new_text = new_text[len(pre):]
+    links = post not in ctx.keep_md
+    out, cur, pos = [], 0, 0
+    for m in LREF.finditer(old):
+        scratch = Render()
+        _, piece = conv(scratch, post, m.group(0), ctx)
+        seg_old = old[pos:m.start()]
+        pos = m.end()
+        lm = LINK.fullmatch(piece)
+        if lm:
+            hit = next((x for x in LINK.finditer(new_text, cur) if x.group(1) == lm.group(1)), None)
+            if not hit:
+                return None
+            seg, lab = new_text[cur:hit.start()], hit.group(2).strip()
+            if lab == lm.group(2).strip():
+                tok = m.group(0)
+            elif m.group(1):                                   # [label]([[x]]) / [label](((x))): new label
+                tok = "[%s]%s" % (lab, m.group(0)[m.group(0).index("]") + 1:])
+            elif m.group(5) and not m.group(4):                # [[x]]
+                tok = "[%s]([[%s]])" % (lab, m.group(5).strip())
+            elif m.group(6):                                   # ((uuid))
+                tok = "[%s](((%s)))" % (lab, m.group(6))
+            else:
+                return None
+            cur = hit.end()
+        elif piece:
+            at = new_text.find(piece, cur)
+            if at < 0:
+                return None
+            seg, tok, cur = new_text[cur:at], m.group(0), at + len(piece)
+        else:
+            return None                                        # a removed link leaves no anchor to align on
+        if seg != studio_text(seg_old, links) and _unknown_links(seg, seg_old, urls):
+            return None
+        out.append(logseq_text(seg, seg_old, links, urls) if seg != studio_text(seg_old, links) else seg_old)
+        out.append(tok)
+    tail_old = old[pos:]
+    tail = new_text[cur:]
+    if tail != studio_text(tail_old, links) and _unknown_links(tail, tail_old, urls):
+        return None
+    out.append(logseq_text(tail, tail_old, links, urls) if tail != studio_text(tail_old, links) else tail_old)
+    t = "".join(out)
+    if conv(Render(), post, t, ctx)[1] != new_text.strip():
+        return None
+    return t
+
+
+def _unknown_links(studio, old_title, urls):
+    """Blyg links in a Studio segment whose item URL is unknown (they couldn't be written as Logseq links)."""
+    known = set((urls or {}).keys()) | {m.group(3) for m in MDLINK.finditer(old_title or "")}
+    return [m.group(1) for m in TRANS.finditer(studio) if not m.group(0).startswith("!") and m.group(1) not in known]
+
+
+def raw_index(kids):
+    out = {}
+
+    def walk(nodes, parent):
+        for n in nodes:
+            out[n["id"]] = (n, parent)
+            walk(n.get("children", []), n["id"])
+    walk(kids, None)
+    return out
+
+
+def struct_plan(post, title, kids, ctx, new_md, root_src=None, is_page=False, urls=None):
+    """Plan the Logseq changes that make this post render as `new_md` (Studio's text without 'Linked from').
+    -> (plan, None) or (None, reason). plan = {"texts": [(block, new title)], "place": [(key, parent, prev)],
+    "new": {key: title}, "removed": [block], "sim": simulated children}. key = a block id or 'new:<n>'; parent
+    None = the post itself; prev None = first rendered child."""
+    r = render(post, title, kids, ctx, root_src)
+    if same_text(new_md, r.body):
+        return {"texts": [], "place": [], "new": {}, "removed": [], "sim": kids}, None
+    old = r.units
+    new = md_units(new_md)
+    if not new:
+        return None, "Studio text doesn't parse as paragraphs and lists"
+    mp = align_units(old, new)
+    raw = raw_index(kids)
+    used = set(mp.values())
+    for i, u in enumerate(old):
+        if u["inl"] and i not in used:
+            return None, "an edit inside text inlined from an embedded block"
+    for j, i in mp.items():
+        if old[i]["inl"] and old[i]["text"] != new[j]["text"]:
+            return None, "an edit inside text inlined from an embedded block"
+        if old[i]["kind"] == "quote" and old[i]["text"] != new[j]["text"]:
+            return None, "an edit inside a quote"
+    texts, newt = [], {}
+    if new[0]["text"] != old[0]["text"]:
+        if is_page:
+            return None, "the title of a page post changed (rename the page in Logseq)"
+        if root_src:
+            return None, "the title line is a quote"
+        t = rebuild_title(post, {"title": title}, new[0]["text"], ctx, urls)
+        if t is None:
+            return None, "the title's links don't map back"
+        texts.append((post, t))
+    # desired tree
+    placed, nkey = [], 0
+    last_top, last_at = None, {}
+    for j, u in enumerate(new[1:], 1):
+        i = mp.get(j)
+        o = old[i] if i is not None else None
+        if o and o["inl"] == "in":
+            last_at[u["depth"]] = "INLINE"
+            continue
+        if o is None:
+            if u["kind"] == "quote":
+                return None, "a quote was edited or added in Studio"
+            if _DIRECTIVE.search(u["text"]) or re.search(r"(?m)^\s*!\[\[", u["text"]):
+                return None, "a quote added in Studio"
+            if post not in ctx.keep_md and _unknown_links(u["text"], "", urls):
+                return None, "a link to an item I can't find the address of"
+            nkey += 1
+            key = "new:%d" % nkey
+            newt[key] = logseq_text(u["text"], "", post not in ctx.keep_md, urls)
+        else:
+            key = o["tid"]
+            if key not in raw:
+                return None, "block %s isn't in the post's tree" % key
+            if o["kind"] != "quote" and not o["inl"] and o["text"] != u["text"]:
+                if o["node"].get("src") or o["node"].get("link"):
+                    return None, "an edit inside a quote"
+                t = rebuild_title(post, o["node"], u["text"], ctx, urls)
+                if t is None:
+                    return None, "links in an edited paragraph don't map back to the same targets"
+                texts.append((key, t))
+        if u["kind"] in ("para", "quote") and u["depth"] == -1:
+            if u["kind"] == "quote" and o and raw[key][1] is not None:
+                parent = raw[key][1]          # a quote inside a list keeps its place (markdown can't show it)
+            else:
+                parent, last_top = None, key
+                last_at = {}
+        else:
+            d = u["depth"]
+            parent = last_top if d == 0 else last_at.get(d - 1)
+            if parent is None or parent == "INLINE":
+                return None, "a list item without a paragraph or item above it"
+            last_at = {k: v for k, v in last_at.items() if k < d}
+            last_at[d] = key
+        placed.append((key, parent))
+    keys = {k for k, _ in placed}
+    tpos = dict(texts)
+    shown = {k for k in raw if not _hidden(raw, k)}
+    removed = [k for k in raw if k in shown and k not in keys]
+    removed = [k for k in removed if not _ancestor_in(raw, k, set(removed))]
+
+    # simulate
+    def mk(key):
+        if str(key).startswith("new:"):
+            return {"id": None, "title": newt[key], "children": [], "link": None, "heading": None, "skip": False}
+        n = raw[key][0]
+        return dict(n, title=tpos.get(key, n.get("title")), children=[])
+    sim = {k: mk(k) for k in keys}
+    top = []
+    for k, par in placed:
+        (top if par is None else sim[par]["children"]).append(sim[k])
+    for k, (n, par) in raw.items():               # unrendered children (notes, #NoBlyg...) stay where they are
+        if n.get("skip") and (par is None or par in sim):
+            (top if par is None else sim[par]["children"]).append(n)
+    rr = render(post, tpos.get(post, title), top, ctx, root_src)
+    if not same_text(new_md, rr.body):
+        return None, "couldn't map the edit onto the Logseq tree"
+    place, prev = [], {}
+    old_prev = {}
+    for par_key in [None] + [k for k in raw]:
+        sibs = [n["id"] for n in (kids if par_key is None else raw[par_key][0].get("children", []))
+                if not n.get("skip") and n["id"] in keys]      # blocks leaving don't count as neighbours
+        for a, b in zip([None] + sibs, sibs):
+            old_prev[b] = (par_key, a)
+    for k, par in placed:
+        pv = prev.get(par)
+        if str(k).startswith("new:") or old_prev.get(k) != (par, pv):
+            place.append((k, par, pv))
+        prev[par] = k
+    return {"texts": texts, "place": place, "new": newt, "removed": removed, "sim": top}, None
+
+
+def _hidden(raw, k):
+    """True when the block or an ancestor is left out of the render (agent note, #NoBlyg, property value)."""
+    while k is not None:
+        if raw[k][0].get("skip"):
+            return True
+        k = raw[k][1]
+    return False
+
+
+def _ancestor_in(raw, k, ids):
+    p = raw[k][1]
+    while p is not None:
+        if p in ids:
+            return True
+        p = raw[p][1]
+    return False
+
+
 def pull_words(st, b, rec, item, items=None, ps=None):
     """Structured post edited in Studio: apply word-only paragraph edits to the matching Logseq blocks.
     -> True when handled (applied, or nothing to apply), False when the edit needs a human."""
@@ -1905,6 +2477,98 @@ def pull_words(st, b, rec, item, items=None, ps=None):
     return True
 
 
+def et_day():
+    n = datetime.datetime.now(TZ)
+    return n.strftime("%a %b ") + str(n.day) + n.strftime(", %Y") + " " + CFG.get("tz_label", "ET")
+
+
+def holding_block(b):
+    """'Removed in Studio (<ET date>)' at the end of the post (tagged #NoBlyg + #AI-GENERATED, so neither it nor
+    what's under it is ever rendered): where the structural pull moves blocks Studio removed. Reused per day."""
+    text = "Removed in Studio (%s)" % et_day()
+    if b in PAGE_POSTS:
+        rows = q('[:find ?c ?t :in $ ?p :where [?c :block/page ?p] [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % b) or []
+    else:
+        rows = q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % b) or []
+    hit = [c for c, t in rows if (t or "").strip() == text]
+    if hit:
+        return max(hit)
+    tags = [AI] + ([NOBLYG[0]] if NOBLYG[0] else [])
+    if b in PAGE_POSTS:
+        return new_child(parent_page=title_of(b), text=text, tags=tags, props_edn="{:%s true}" % ACK)
+    return new_child(parent_id=b, text=text, tags=tags, props_edn="{:%s true}" % ACK)
+
+
+def apply_plan(b, plan):
+    """Carry out a struct_plan: text updates, new blocks + moves in document order, then soft deletes (moved under
+    the holding block, never removed). -> (new block ids, holding block or None)."""
+    ids = {}
+
+    def real(k):
+        return ids.get(k, k)
+    for nid, t in plan["texts"]:
+        L("upsert", "block", "--id", str(nid), "--content", t)
+    for k, par, pv in plan["place"]:
+        parent = b if par is None else real(par)
+        where = ["--target-id", str(real(pv)), "--pos", "sibling"] if pv is not None else \
+            ["--target-id", str(parent), "--pos", "first-child"]
+        if str(k).startswith("new:"):
+            t = plan["new"][k]
+            before = set(q('[:find [?c ...] :in $ ?p :where [?c :block/parent ?p]]', "[%d]" % parent) or [])
+            L("upsert", "block", "--content", t, *where)
+            rows = q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % parent) or []
+            cand = [c for c, tt in rows if c not in before and (tt or "").strip() == t.strip()] or \
+                [c for c, tt in rows if c not in before]
+            if not cand:
+                raise RuntimeError("new block not found under %d: %s" % (parent, t[:60]))
+            ids[k] = max(cand)
+            L("upsert", "block", "--id", str(ids[k]), "--update-properties", "{:%s true}" % ACK)   # ack (untagged)
+        else:
+            L("upsert", "block", "--id", str(k), *where)
+    hold = None
+    if plan["removed"]:
+        hold = holding_block(b)
+        for k in plan["removed"]:
+            L("upsert", "block", "--id", str(k), "--target-id", str(hold), "--pos", "last-child")
+    return sorted(ids.values()), hold
+
+
+def pull_struct(st, b, rec, item, items=None, ps=None):
+    """Structured post edited in Studio beyond word changes: align and apply (see struct_plan).
+    -> (True, None) when applied, (False, reason) when it needs a human."""
+    ps = ps or posts()
+    if b not in ps:
+        return False, "post block not found"
+    status = {i: it.get("status") for i, it in (items or {}).items()}
+    tr, ctx = context(st, ps, status, items)
+    new_md = strip_backlinks(item.get("contentMd"))
+    urls = link_urls(new_md, items, st)
+    plan, why = struct_plan(b, ps[b]["title"], tr.get(b, []), ctx, new_md, ps[b].get("src"), ps[b].get("is_page"), urls)
+    if plan is None:
+        return False, why
+    summary = "%d text update(s), %d new block(s), %d moved, %d removed (soft)" % (
+        len(plan["texts"]), len(plan["new"]), len([1 for k, _, _ in plan["place"] if not str(k).startswith("new:")]),
+        len(plan["removed"]))
+    if DRY:
+        print("would apply Studio structure edit to post %d: %s" % (b, summary))
+        return True, None
+    new_ids, hold = apply_plan(b, plan)
+    ps2 = posts()
+    tr2, ctx2 = context(st, ps2, status, items)
+    r2 = render(b, ps2[b]["title"], tr2.get(b, []), ctx2, ps2[b].get("src"))
+    ok = same_text(new_md, r2.body)
+    rec.update(studio_hash=sshash(item.get("contentMd")), revision=item.get("revision"))
+    rec["hash"] = canon_hash(st, b, ps2)
+    rec.pop("body_hash", None)
+    for k in ("conflict", "studio_notice"):
+        rec.pop(k, None)
+    say(st, "Studio edit synced into Logseq post %d (%s): %s%s%s%s" % (
+        b, rec["id"], summary, "; new blocks %s" % new_ids if new_ids else "",
+        "; removed blocks are under 'Removed in Studio' (block %d, excluded from the post)" % hold if hold else "",
+        "" if ok else ". WARNING: the Logseq render still differs from Studio; check the post"))
+    return True, None
+
+
 def pull_update(st, b, rec, item, cur_hash=None, items=None, ps=None):
     sh_ = sshash(item.get("contentMd"))
     if item.get("status") == "public" and not rec.get("published"):
@@ -1927,11 +2591,13 @@ def pull_update(st, b, rec, item, cur_hash=None, items=None, ps=None):
     if rec.get("structured") or b in PAGE_POSTS:     # page posts are always built from a tree
         if pull_words(st, b, rec, item, items, ps):
             return
+        done, why = pull_struct(st, b, rec, item, items, ps)
+        if done:
+            return
         if rec.get("studio_notice") != sh_:
-            say(st, "Block %d (%s) was edited in Studio, but it's built from a Logseq tree (links/embeds/lists) and the "
-                    "edit is more than word changes inside its paragraphs (or touches text inlined from an embedded "
-                    "block), so I don't rewrite Logseq from Studio. Copy the edit into Logseq (for inlined text: into "
-                    "the embedded block itself); the next sync pushes it back." % (b, rec["id"]))
+            say(st, "Block %d (%s) was edited in Studio, but I can't map the edit onto its Logseq tree (%s), so I "
+                    "didn't change Logseq. Copy the edit into Logseq (for inlined text: into the embedded block "
+                    "itself); the next sync pushes it back." % (b, rec["id"], why))
             rec["studio_notice"] = sh_
         return
     srcs = sources(item)

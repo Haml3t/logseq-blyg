@@ -35,9 +35,16 @@ Studio owns ids, versions, feeds and mentions.
   back verbatim (edit a quote in Studio: if you edit the readable line in Logseq you get one notice and the
   quote stays as it was). So a post written in Studio stays two-way; it only turns one-way (`lossy`) when a
   paragraph really can't make the trip, e.g. a link whose URL can't be found.
-- **Structured posts take word edits from Studio.** A post built from a Logseq tree (links, embeds, nested lists)
-  takes Studio edits that only change words inside paragraphs or list items that map to plain Logseq blocks.
-  Anything else (a link, the list structure, the number of blocks, the title) gets one notice instead.
+- **Structured posts take Studio edits, structure included.** A post built from a Logseq tree (links, embeds,
+  nested lists, page posts) takes word edits inside paragraphs or list items directly. Bigger edits go through a
+  structural pull: the post's rendered paragraphs and list items (each tied to one block) are aligned with Studio's;
+  changed text updates that block (links are anchors: same target, a new label becomes a labeled ref
+  `[label]([[x]])`), a new paragraph becomes a new block at that spot, a changed nesting moves blocks, and a removed
+  paragraph is a *soft* delete: the block and its subtree move under a `Removed in Studio (<date>)` block at the end
+  of the post (tagged `#NoBlyg` and `#AI-GENERATED`, so it's never published), never deleted. The plan is applied
+  only if the simulated tree renders exactly to Studio's text. Edits inside inlined or quoted text, new quotes,
+  links to items whose address is unknown, and a page post's title get one notice instead; both sides edited gets
+  one conflict notice and nothing is written.
 - **Telegram capture.** `blyg-publish.py capture <text>` creates a new `#BlygPost` journal block and a draft, and
   posts a preview. This is used from a Telegram "Blyg drafts" topic.
 - **Nested outlines.** Children of a child block become a nested markdown list under it; a `## Heading` child
@@ -46,8 +53,13 @@ Studio owns ids, versions, feeds and mentions.
   `[[<blyg-id> | <post title>]]`. Until the target is public its title is plain text; when it goes public the
   referrer is republished with the note `Linked: <title>`.
 - **Transclusions (quotes).** A native Logseq embed (`{{embed ((uuid))}}`) of another `#BlygPost` becomes a
-  Blygger transclusion `![[<blyg-id> | <post title>]]` on its own line, so the whole target post shows inside
-  the referrer. Rule of thumb: ref = link, embed = quote. Inside a list the quote ends the list at that point
+  Blygger quote on its own line. Rule of thumb: ref = link, embed = quote. Once the target is public it is a
+  *passage* quote of the target's body without its generated `## Linked from` section: `![[<blyg-id> | <title>]]`
+  followed by `> ` lines (title line included). Studio matches a passage by plain text (one line per HTML block of
+  the target's live version) and publishes it as plain paragraphs, so lists, headings and link anchors inside it
+  show as plain text. If the target's text has a formula or quotes other posts (a passage would flatten those), the
+  embed stays a whole-post quote `![[<blyg-id> | <title>]]`, which shows the target's `Linked from` too; you get one
+  notice saying so. Inside a list the quote ends the list at that point
   (Studio needs the directive alone on a line) and the list resumes after it. Until the target is public the
   embed renders exactly like a pending link (plain title, same place); when it goes public the referrer is
   republished with `Quoted: <title>` (drafts just get the new text). Studio facts: quotes resolve in threads only
@@ -66,6 +78,17 @@ Studio owns ids, versions, feeds and mentions.
   inlined text can't be mapped back: you get one notice. Example: a recipe post is one `#BlygPost` on the recipe's
   page whose children embed the page's sections (Summary, Ingredients, Method, ...), so the post is the page text,
   word for word, and follows every edit.
+- **Embeds of a block inside another post = passage quotes.** If the embedded block lives inside another post (a
+  descendant of a `#BlygPost` block, or any block of a page post) and that post is public, the embed becomes a
+  passage quote of that post holding exactly the block's text and subtree as that post renders it (found through
+  Studio's own renderer, `POST /preview`, in the post's live version). While that post is a draft, or when the
+  passage can't be found (unpublished edits, a formula, a quote inside), the block is inlined as above, with one
+  notice. The content hash is the same either way; on a public referrer the switch goes through its publish mode
+  like an edit (staged: pending changes + review), never live on its own. Note Studio's plain-text projection
+  merges a list item's text with its first nested item's text into one paragraph. Example: Instant Pot tips live on
+  an 'Instant Pot' page post and the recipe embeds them; once the Instant Pot post is public the recipe quotes them.
+- **Temporary hold on the new rendering.** A state record with `whole_quotes: true` keeps that post's embeds as
+  before (whole-post quotes, inlining), so a public post's text doesn't change until its owner agrees.
 - **Page posts.** A *page* tagged `#BlygPost` is a post: the title line is the page title, the body is the page's
   top-level blocks with their subtrees, in page order, rendered like a block post's children. Its post state
   (`blyg-id`, `publish`, `publish-mode`, ...) is stored as page properties, and the agent's notes go at the end of
@@ -118,8 +141,8 @@ blocks publish their subtree inline, pages can be posts, #NoBlyg/backstop exclus
 to private notes go through a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
 Still open:
 
-1. **Partial quotes and quote refresh.** Embeds quote the whole post. Quoting a passage (`![[id]]` + a `>` block)
-   and republishing referrers when a quoted post gets a new version are not built.
+1. **Quote refresh.** Embeds quote a passage of the target's live version (see above); republishing referrers
+   when a quoted post gets a new version is not automated.
 2. **Pages as posts.** A whole page (tagged or listed) becomes a thread, and its child blocks become fragments
    that the thread quotes in order. This is the "outline = thread of quoted fragments" mapping.
 3. **Agent-drafted change notes.** Today's notes are deterministic (`Added:` / `Edited:` / `Updated`). An agent
@@ -128,8 +151,10 @@ Still open:
 4. **Keeping the mapping intact.** Block UUID <-> blyg id is stored on the block (`blyg-id`) and in the state
    file. Renames, moves and deletions in Logseq must not break links that are already published (no automatic
    withdrawal, following goddinpotty's rule).
-5. **Studio edits to structured posts.** Posts built from links, embeds or nested lists are not rewritten from
-   Studio edits (you get a notice); a round trip back into the tree isn't built.
+5. **Studio edits inside embedded content.** The structural pull maps Studio edits back onto the post's own
+   blocks; edits inside inlined or quoted text still need a human (one notice).
+6. **Native backlinks.** Studio 0.63 lists same-blyg *quotes* (not plain links) under 'Local mentions' on the quoted
+   item's page, so the generated `Linked from` section duplicates those; plain links still need it.
 
 The design notes and prior-art survey are in [`docs/research/`](docs/research/).
 
@@ -138,7 +163,7 @@ The design notes and prior-art survey are in [`docs/research/`](docs/research/).
 - `blyg-publish.py`: the sync. `sync` (the default, run by cron), `pull`, `publish <blyg-id|block-id> [--note ..]`,
   `link <post> <target> placeholder|text|remove`, `capture <text>`, `--dry-run`. Env `BLYG_QUIET=1` (print only),
   `BLYG_ONLY=<block,...>` (limit a run to some posts, for testing).
-- `tests/test_sync.py`: offline unit tests (render, transclusions, inline embeds, page posts, exclusions, labeled refs, backlinks, modes, link gate, series) against a
+- `tests/test_sync.py`: offline unit tests (render, transclusions, passage quotes, inline embeds, page posts, exclusions, labeled refs, structural pull, backlinks, modes, link gate, series) against a
   fake Studio.
 - `blyg_api.py`: a tiny Studio REST client (`python3 blyg_api.py GET /items`).
 - `config.example.json`: copy it to `config.json` and fill it in.

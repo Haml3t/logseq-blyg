@@ -1001,6 +1001,7 @@ class StructuredWords(unittest.TestCase):
         bp.posts = lambda: {1: {"title": "Title", "src": None}}
         bp.context = lambda st, ps, status, items=None: ({1: self.tree()}, ctx())
         bp.canon_hash = lambda st, b, ps=None: "h2"
+        bp.link_urls = lambda md, items=None, st=None: {}
         rec = {"id": "x" * 26, "structured": True, "hash": "h", "studio_hash": "old", "revision": 1}
         bp.pull_update({"posts": {"1": rec}}, 1, rec, {"id": "x" * 26, "status": "draft", "contentMd": new,
                                                         "revision": 2}, cur_hash, {}, {1: {"title": "Title"}})
@@ -1013,9 +1014,11 @@ class StructuredWords(unittest.TestCase):
         self.assertTrue(any("1 paragraph block" in s for s in said))
 
     def test_pull_update_structured_other_edit_notice(self):
-        rec, said, writes = self.run_pull(self.base() + "\nNew paragraph\n")
+        # an edit that can't be mapped (a link added to a ref block's line changes its target) -> one notice
+        rec, said, writes = self.run_pull(self.base().replace("- [[%s | Post ten]]" % ("a" * 26),
+                                                              "- [[%s | Other]] and more" % ("c" * 26)))
         self.assertEqual(writes, [])
-        self.assertTrue(any("more than word changes" in s for s in said))
+        self.assertTrue(any("can't map the edit" in s for s in said), said)
         self.assertEqual(rec["studio_hash"], "old")
 
     def test_pull_update_conflict_writes_nothing(self):
@@ -1024,11 +1027,267 @@ class StructuredWords(unittest.TestCase):
         self.assertTrue(any("Conflict" in s for s in said))
 
     def setUp(self):
-        self._saved = {k: getattr(bp, k) for k in ("say", "L", "posts", "context", "canon_hash", "q")}
+        self._saved = {k: getattr(bp, k) for k in ("say", "L", "posts", "context", "canon_hash", "q", "link_urls")}
 
     def tearDown(self):
         for k, v in self._saved.items():
             setattr(bp, k, v)
+
+
+AA = "a" * 26
+
+
+class PassageQuotes(unittest.TestCase):
+    """A1: an embed of a public post quotes its body minus 'Linked from'; A2: an embed of a block inside a public
+    post quotes that passage of the post. Selection text = Studio's own plain-text projection."""
+
+    def test_selection_text_port(self):
+        html = ("<p>Title</p>\n<h2>Method</h2>\n<ul>\n<li>dig &amp; stir. it&#39;s &quot;fine&quot;\n<ul>\n"
+                "<li>burn   warning</li>\n</ul>\n</li>\n<li>next</li>\n</ul>\n<h2>Linked from</h2>\n<ul>\n"
+                "<li><a href=\"x\">Hub</a></li>\n</ul>\n")
+        self.assertEqual(bp.selection_text(html), "Title\nMethod\ndig & stir. it's \"fine\" burn warning\nnext\n"
+                                                   "Linked from\nHub")
+        self.assertEqual(bp.selection_text(bp.body_html(html)), "Title\nMethod\ndig & stir. it's \"fine\" burn warning\nnext")
+
+    def test_quote_md_escapes(self):
+        self.assertEqual(bp.quote_md("a *b* [c] $x$\n# not a heading\n- not a list\n1. not ordered"),
+                         "> a \\*b\\* \\[c\\] \\$x\\$\n>\n> \\# not a heading\n>\n> \\- not a list\n>\n> 1\\. not ordered")
+
+    def test_a1_passage_and_hold(self):
+        c = ctx(passages={(10, None): "Post ten\nBody line."})
+        r = bp.render(1, "Mods", [node("Intro."), node(link=10)], c)
+        self.assertEqual(r.body, "Mods\n\nIntro.\n\n![[%s | Post ten]]\n> Post ten\n>\n> Body line.\n" % AA)
+        self.assertEqual(r.live, [10])
+        held = bp.render(1, "Mods", [node("Intro."), node(link=10)],
+                         ctx(passages={(10, None): "Post ten\nBody line."}, whole_quotes={1}))
+        self.assertEqual(held.body, "Mods\n\nIntro.\n\n![[%s | Post ten]]\n" % AA)
+        self.assertEqual(held.canon, r.canon)
+
+    def test_a1_passage_in_list_breaks_list(self):
+        c = ctx(passages={(10, None): "Post ten"})
+        r = bp.render(1, "Hub", [node("## Docs", [node("before"), node(link=10), node("after")])], c)
+        self.assertEqual(r.body, "Hub\n\n## Docs\n\n- before\n\n![[%s | Post ten]]\n> Post ten\n\n- after\n" % AA)
+
+    def test_a1_fallback_whole_with_note(self):
+        r = bp.render(1, "Hub", [node(link=10)], ctx(why={(10, None): "it quotes other posts"}))
+        self.assertEqual(r.body, "Hub\n\n![[%s | Post ten]]\n" % AA)
+        self.assertEqual(r.notes, ["embed of post 10 quotes the whole post: it quotes other posts"])
+
+    def blocks(self):
+        tip = tnode(55, "dig your spoon", [tnode(56, "burn warning")])
+        return {55: tip, 56: tip["children"][0]}
+
+    def test_a2_inline_while_draft_passage_when_public(self):
+        kids = [tnode(2, "Method", [tnode(3, "add stock"), tnode(4, "", link=55), tnode(5, "add chicken")])]
+        draft = ctx(blocks=self.blocks(), contain={55: 20, 56: 20}, passages={(20, 55): "dig your spoon burn warning"})
+        r1 = bp.render(1, "Stew", kids, draft)
+        self.assertEqual(r1.body, "Stew\n\nMethod\n\n- add stock\n- dig your spoon\n  - burn warning\n- add chicken\n")
+        pub = ctx(blocks=self.blocks(), contain={55: 20, 56: 20}, passages={(20, 55): "dig your spoon burn warning"},
+                  status={"a" * 26: "public", "b" * 26: "public"})
+        r2 = bp.render(1, "Stew", kids, pub)
+        self.assertEqual(r2.body, "Stew\n\nMethod\n\n- add stock\n\n![[%s | Post twenty]]\n> dig your spoon burn warning"
+                                  "\n\n- add chicken\n" % ("b" * 26))
+        self.assertEqual(r1.canon, r2.canon)                 # status-independent
+        self.assertEqual((r2.passages, r2.live), ([20], [20]))
+        held = bp.render(1, "Stew", kids, ctx(blocks=self.blocks(), contain={55: 20, 56: 20}, whole_quotes={1},
+                                              passages={(20, 55): "x"}, status={"b" * 26: "public"}))
+        self.assertEqual(held.body, r1.body)
+
+    def test_a2_no_passage_inlines_with_note(self):
+        kids = [tnode(4, "", link=55, children=[tnode(6, "my own note")])]
+        c = ctx(blocks=self.blocks(), contain={55: 20}, status={"b" * 26: "public"},
+                why={(20, 55): "the block has a formula"})
+        r = bp.render(1, "Stew", kids, c)
+        self.assertEqual(r.body, "Stew\n\ndig your spoon\n\n- burn warning\n- my own note\n")
+        self.assertTrue(r.notes and "formula" in r.notes[0])
+
+    def test_a2_own_children_follow_quote(self):
+        kids = [tnode(4, "", link=55, children=[tnode(6, "my own note")])]
+        c = ctx(blocks=self.blocks(), contain={55: 20}, status={"b" * 26: "public"}, passages={(20, 55): "dig"})
+        r = bp.render(1, "Stew", kids, c)
+        self.assertEqual(r.body, "Stew\n\n![[%s | Post twenty]]\n> dig\n\n- my own note\n" % ("b" * 26))
+
+    def test_frags(self):
+        kids = [tnode(2, "Method", [tnode(3, "a"), tnode(55, "dig", [tnode(56, "burn\nwarn")])])]
+        r = bp.render(20, "Pot", kids, ctx())
+        self.assertEqual(r.frags[55], "- dig\n  - burn\n    warn")
+        self.assertEqual(r.frags[2], "Method\n\n- a\n- dig\n  - burn\n    warn")
+
+    def test_find_passages(self):
+        tr = {1: [tnode(2, "", link=10), tnode(3, "", link=55)], 20: [tnode(54, "Tips", [tnode(55, "dig *it*")])]}
+        ps = {1: {"title": "Mods"}, 20: {"title": "Pot"}}
+        c = ctx(contain=bp.containment(tr), status={"a" * 26: "public", "b" * 26: "public"},
+                blocks={54: tr[20][0], 55: tr[20][0]["children"][0]})
+        html = {"a" * 26: "<p>Post ten</p>\n<p>Body</p>\n<h2>Linked from</h2>\n<ul>\n<li>x</li>\n</ul>\n",
+                "b" * 26: "<p>Pot</p>\n<p>Tips</p>\n<ul>\n<li>dig <em>it</em></li>\n</ul>\n"}
+        saved = bp.live_html, bp.preview_html
+        bp.live_html = lambda bid, v=None: html[bid]
+        bp.preview_html = lambda md: ("<ul>\n<li>dig <em>it</em></li>\n</ul>\n", []) if md == "- dig *it*" else ("?", [])
+        try:
+            bp.find_passages(tr, ps, c)
+        finally:
+            bp.live_html, bp.preview_html = saved
+        self.assertEqual(c.passages, {(10, None): "Post ten\nBody", (20, 55): "dig it"})
+        self.assertEqual(c.contain[55], 20)
+
+    def test_find_passages_refusals(self):
+        tr = {1: [tnode(2, "", link=10), tnode(3, "", link=55)], 20: [tnode(55, "edited text")]}
+        ps = {1: {"title": "Mods"}, 20: {"title": "Pot"}}
+        c = ctx(contain=bp.containment(tr), status={"a" * 26: "public", "b" * 26: "public"}, blocks={55: tr[20][0]})
+        html = {"a" * 26: "<p>T</p><blockquote class=\"blyg-transclusion\"><p>q</p></blockquote>",
+                "b" * 26: "<p>Pot</p><p>old text</p>"}
+        saved = bp.live_html, bp.preview_html
+        bp.live_html = lambda bid, v=None: html[bid]
+        bp.preview_html = lambda md: ("<p>edited text</p>", [])
+        try:
+            bp.find_passages(tr, ps, c)
+        finally:
+            bp.live_html, bp.preview_html = saved
+        self.assertEqual(c.passages, {})
+        self.assertIn("quotes other posts", c.why[(10, None)])
+        self.assertIn("live version", c.why[(20, 55)])
+
+    def test_staged_page_post_a2_goes_to_review_not_live(self):
+        t = Modes()
+        t.setUp()
+        kids = [tnode(2, "Method", [tnode(4, "", link=55)])]
+        draft_c = lambda: ctx(posts={}, status={}, blocks=self.blocks(), contain={55: 20})
+        rec = t.run_one(5, "Stew", kids, mode="staged", c=draft_c())
+        it = t.fs.items[rec["id"]]
+        it.update(status="public", version=1, published={"contentMd": it["contentMd"]})
+        rec["published"] = "u"
+        t.run_one(5, "Stew", kids, mode="staged", c=draft_c())
+        self.assertEqual(it["version"], 1)
+        pub = ctx(posts={20: {"title": "Pot", "bid": "p" * 26}}, status={"p" * 26: "public"}, blocks=self.blocks(),
+                  contain={55: 20}, passages={(20, 55): "dig your spoon burn warning"})
+        t.run_one(5, "Stew", kids, mode="staged", c=pub)
+        self.assertEqual(it["version"], 1)                  # nothing went live
+        self.assertTrue(it["dirty"])
+        self.assertIn("> dig your spoon", it["contentMd"])
+        self.assertTrue(any("Staged changes" in s for s in t.said))
+
+
+NT_TREE = lambda: [tnode(20, "One of my core beliefs comes from working in operations:"),
+                   tnode(21, "That's especially true in my own life, where the person required is me."),
+                   tnode(22, "## What it means in practice", [tnode(23, "**Collect data** without asking me."),
+                                                          tnode(24, "**Let the agent** do the setup.")]),
+                   tnode(28, "## Touches I keep on purpose"),
+                   tnode(29, "Some touches are the point. Publishing is one."),
+                   tnode(30, "In the dev logs I count the touches honestly."),
+                   tnode(40, "Draft (Hermes...)", skip=True)]
+
+
+class StructuralPull(unittest.TestCase):
+    def test_md_units(self):
+        u = bp.md_units("T\n\npara\n\n## H\n\n- a\n  - b\n    wrapped\n- c\n\n![[%s | X]]\n> q\n" % AA)
+        self.assertEqual([(x["kind"], x["depth"], x["text"]) for x in u],
+                         [("title", -1, "T"), ("para", -1, "para"), ("para", -1, "## H"), ("item", 0, "a"),
+                          ("item", 1, "b\nwrapped"), ("item", 0, "c"), ("quote", -1, "![[%s | X]]\n> q" % AA)])
+        self.assertIsNone(bp.md_units("T\n\n   - odd indent\n"))
+
+    def test_no_touch_shape(self):
+        new = ("The no-touch principle\n\nOne of my axioms comes from a) working in operations and b) more: if "
+               "something needs a person it won't happen.\n\nIn my own life, the person required to do these things "
+               "is, tragically, me. Computers have been a boon.")
+        plan, why = bp.struct_plan(1, "The no-touch principle", NT_TREE(), ctx(), new)
+        self.assertIsNone(why)
+        self.assertEqual([k for k, _ in plan["texts"]], [20, 21])
+        self.assertEqual(plan["removed"], [22, 28, 29, 30])
+        self.assertEqual(plan["place"], [])
+        self.assertTrue(bp.same_text(new, bp.render(1, "The no-touch principle", plan["sim"], ctx()).body))
+
+    def test_insert_and_move(self):
+        kids = [tnode(2, "alpha paragraph here"), tnode(3, "## Section", [tnode(4, "item one"), tnode(5, "item two")])]
+        new = "T\n\nalpha paragraph here\n\nbrand new paragraph\n\n## Section\n\n- item two\n- item one\n"
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), new)
+        self.assertIsNone(why)
+        # monotone alignment: a reorder is a soft delete + a new block with the same text (never a silent swap)
+        self.assertEqual(plan["new"], {"new:1": "brand new paragraph", "new:2": "item two"})
+        self.assertEqual(plan["removed"], [5])
+        self.assertTrue(bp.same_text(new, bp.render(1, "T", plan["sim"], ctx()).body))
+        self.assertIn(("new:1", None, 2), plan["place"])
+
+    def test_outdent_after_heading_removed(self):
+        kids = [tnode(2, "intro"), tnode(3, "## Section", [tnode(4, "first long item text"), tnode(5, "second")])]
+        new = "T\n\nintro\n\nfirst long item text\n\n- second\n"
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), new)
+        self.assertIsNone(why, why)
+        self.assertEqual(plan["removed"], [3])
+        self.assertEqual(plan["place"], [(4, None, 2), (5, 4, None)])
+
+    def test_label_change_becomes_labeled_ref(self):
+        kids = [tnode(2, "see [[%s]] there" % U1)]
+        new = "T\n\nsee [[%s | the ten post]] over there\n" % AA
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), new)
+        self.assertIsNone(why)
+        self.assertEqual(plan["texts"], [(2, "see [the ten post]([[%s]]) over there" % U1)])
+
+    def test_link_target_change_refused(self):
+        kids = [tnode(2, "see [[%s]] there" % U1)]
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), "T\n\nsee [[%s | Post ten]] there\n" % ("c" * 26))
+        self.assertIsNone(plan)
+
+    def test_pending_ref_text_is_anchor(self):
+        kids = [tnode(2, "read [[%s]] now" % U2)]          # Post twenty is a draft: plain title
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), "T\n\nplease read Post twenty today\n")
+        self.assertEqual(plan["texts"], [(2, "please read [[%s]] today" % U2)])
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), "T\n\nplease read Post 20 today\n")
+        self.assertIsNone(plan)
+
+    def test_inline_edit_refused_outside_ok(self):
+        b = InlineEmbeds().blocks()
+        kids = [tnode(2, "my intro"), tnode(3, "", link=40)]
+        base = bp.render(1, "T", kids, ctx(blocks=b)).body
+        plan, why = bp.struct_plan(1, "T", kids, ctx(blocks=b), base.replace("step one", "step 1"))
+        self.assertIsNone(plan)
+        self.assertIn("inlined", why)
+        plan, why = bp.struct_plan(1, "T", kids, ctx(blocks=b), base + "\nadded at the end\n")
+        self.assertIsNone(why, why)
+        self.assertEqual(list(plan["new"].values()), ["added at the end"])
+        plan, why = bp.struct_plan(1, "T", kids, ctx(blocks=b), base.replace("my intro\n\n", ""))
+        self.assertEqual(plan["removed"], [2])
+
+    def test_heading_property_kept(self):
+        kids = [tnode(2, "Dev logs", heading=2), tnode(3, "body")]
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), "T\n\n## Dev logs and more\n\nbody\n")
+        self.assertEqual(plan["texts"], [(2, "Dev logs and more")])
+
+    def test_page_title_change_refused(self):
+        plan, why = bp.struct_plan(1, "Page", [tnode(2, "x")], ctx(), "Other\n\nx\n", is_page=True)
+        self.assertIsNone(plan)
+
+    def test_apply_plan_soft_delete_and_create(self):
+        log, kids_of = [], {1: [2, 40]}
+
+        def fake_q(s, i=None):
+            if "[?c ...]" in s:
+                return list(kids_of.get(int(i.strip("[]")), []))
+            if "?c ?t" in s:
+                p = int(i.strip("[]"))
+                return [[c, "brand new paragraph" if c == 99 else ("Removed in Studio (%s)" % bp.et_day()
+                                                                   if c == 77 else "x")] for c in kids_of.get(p, [])]
+            return []
+
+        def fake_L(*a):
+            log.append(a)
+            if a[:2] == ("upsert", "block") and "--content" in a and "--id" not in a:
+                kids_of[1].append(99)
+            return {}
+        saved = bp.q, bp.L, bp.new_child
+        bp.q, bp.L = fake_q, fake_L
+        bp.new_child = lambda **kw: log.append(("hold", kw["text"], kw["tags"])) or 77
+        try:
+            plan = {"texts": [(2, "changed")], "place": [("new:1", None, 2)], "new": {"new:1": "brand new paragraph"},
+                    "removed": [5, 6]}
+            ids, hold = bp.apply_plan(1, plan)
+        finally:
+            bp.q, bp.L, bp.new_child = saved
+        self.assertEqual((ids, hold), ([99], 77))
+        self.assertIn(("upsert", "block", "--id", "2", "--content", "changed"), log)
+        self.assertIn(("upsert", "block", "--content", "brand new paragraph", "--target-id", "2", "--pos", "sibling"), log)
+        self.assertIn(("upsert", "block", "--id", "5", "--target-id", "77", "--pos", "last-child"), log)
+        self.assertTrue(any(x[0] == "hold" and x[1].startswith("Removed in Studio (") for x in log))
+        self.assertFalse(any("remove" in x for x in log))    # never a hard delete
 
 
 class GateAnswers(unittest.TestCase):
