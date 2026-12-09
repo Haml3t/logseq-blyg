@@ -1,0 +1,44 @@
+{
+  "blyg": "0.4",
+  "id": "28bmdshszav6ye3w8phcwe0p2v",
+  "kind": "thread",
+  "origin": "https://powerfantasy.xyz/blyg/",
+  "page": "t/28bmdshszav6ye3w8phcwe0p2v/",
+  "author": {
+    "name": "(author name removed)",
+    "url": "https://powerfantasy.xyz/blyg/"
+  },
+  "created": "2026-12-09T07:00:28Z",
+  "updated": "2026-12-09T14:45:41Z",
+  "version": 3,
+  "content_md": "Instant Pot\n\n## TIPS AND TRICKS\n\n- when sauteeing then adding cooking liquid (example given for [[5054z0ksmqcpe7gkxxzenqh155 | gochujang chicken stew]] but applies broadly):\n  - IMPORTANT INSTANT POT MANEUVER: dig your spoon/spatula/whatever down the side of the pot to the bottom and stir everything around. You need to make sure that there's no onion/gochujang directly against the bottom of the pot--you want it to be immersed in the stock.\n    - This prevents the IP from detecting stuck ingredients and giving you a burn warning, in which case it refuses to heat up and come to pressure. Then you will have to reopen the pot, probably remove the chicken to access the bottom, and do this, possibly after you came back 45 minutes later expecting dinner to be ready.\n- when loading the pot to the top with something brothy:\n  - once cook is done, either let pressure release naturally as the pot cools down, or position the vent next to the sink, put a paper towel (even better, a dishtowel) over the steam vent and let it rip\n    - the towel will keep most of the broth (potentially a cool color depending on what you made) spray off of your ceiling/walls/cabinets\n    - you will have to wipe down your counter for sure\n    - this is what you get for fully loading an instant pot\n      - I guess you could shrink the batch a bit and not have to deal with this. shooter's choice\n\n## Linked from\n\n- [[5054z0ksmqcpe7gkxxzenqh155 | Gochujang chicken stew]]\n",
+  "content_html": "<p>Instant Pot</p>\n<h2>TIPS AND TRICKS</h2>\n<ul>\n<li>when sauteeing then adding cooking liquid (example given for <a href=\"https://powerfantasy.xyz/blyg/t/5054z0ksmqcpe7gkxxzenqh155/\">gochujang chicken stew</a> but applies broadly):\n<ul>\n<li>IMPORTANT INSTANT POT MANEUVER: dig your spoon/spatula/whatever down the side of the pot to the bottom and stir everything around. You need to make sure that there's no onion/gochujang directly against the bottom of the pot--you want it to be immersed in the stock.\n<ul>\n<li>This prevents the IP from detecting stuck ingredients and giving you a burn warning, in which case it refuses to heat up and come to pressure. Then you will have to reopen the pot, probably remove the chicken to access the bottom, and do this, possibly after you came back 45 minutes later expecting dinner to be ready.</li>\n</ul>\n</li>\n</ul>\n</li>\n<li>when loading the pot to the top with something brothy:\n<ul>\n<li>once cook is done, either let pressure release naturally as the pot cools down, or position the vent next to the sink, put a paper towel (even better, a dishtowel) over the steam vent and let it rip\n<ul>\n<li>the towel will keep most of the broth (potentially a cool color depending on what you made) spray off of your ceiling/walls/cabinets</li>\n<li>you will have to wipe down your counter for sure</li>\n<li>this is what you get for fully loading an instant pot\n<ul>\n<li>I guess you could shrink the batch a bit and not have to deal with this. shooter's choice</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n<h2>Linked from</h2>\n<ul>\n<li><a href=\"https://powerfantasy.xyz/blyg/t/5054z0ksmqcpe7gkxxzenqh155/\">Gochujang chicken stew</a></li>\n</ul>\n",
+  "content_hash": "sha256:330d083209c8019fcd5980b46171819aa986342b1664f3bdce6a4d2de94c0939",
+  "media": [],
+  "transclusions": [],
+  "links": [
+    {
+      "id": "5054z0ksmqcpe7gkxxzenqh155"
+    },
+    {
+      "id": "5054z0ksmqcpe7gkxxzenqh155"
+    }
+  ],
+  "changelog": [
+    {
+      "version": 1,
+      "at": "2026-12-09T14:34:44Z",
+      "note": null
+    },
+    {
+      "version": 2,
+      "at": "2026-12-09T14:35:25Z",
+      "note": "Linked from: Gochujang chicken stew"
+    },
+    {
+      "version": 3,
+      "at": "2026-12-09T14:45:41Z",
+      "note": null
+    }
+  ]
+}
