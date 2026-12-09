@@ -1,0 +1,41 @@
+{
+  "source": {
+    "id": "28bmdshszav6ye3w8phcwe0p2v",
+    "version": 3,
+    "content_hash": "sha256:330d083209c8019fcd5980b46171819aa986342b1664f3bdce6a4d2de94c0939"
+  },
+  "quotes": [
+    {
+      "n": 1,
+      "selector": {
+        "exact": "IMPORTANT INSTANT POT MANEUVER: dig your spoon/spatula/whatever down the side of the pot to the bottom and stir everything around. You need to make sure that there's no onion/gochujang directly against the bottom of the pot--you want it to be immersed in the stock. This prevents the IP from detecting stuck ingredients and giving you a burn warning, in which case it refuses to heat up and come to pressure. Then you will have to reopen the pot, probably remove the chicken to access the bottom, and do this, possibly after you came back 45 minutes later expecting dinner to be ready.",
+        "prefix": "cken stew but applies broadly): ",
+        "suffix": "\nwhen loading the pot to the top"
+      },
+      "source_located_today": true,
+      "baked_today_inner_html": "<p>IMPORTANT INSTANT POT MANEUVER: dig your spoon/spatula/whatever down the side of the pot to the bottom and stir everything around. You need to make sure that there&#39;s no onion/gochujang directly against the bottom of the pot--you want it to be immersed in the stock. This prevents the IP from detecting stuck ingredients and giving you a burn warning, in which case it refuses to heat up and come to pressure. Then you will have to reopen the pot, probably remove the chicken to access the bottom, and do this, possibly after you came back 45 minutes later expecting dinner to be ready.</p>",
+      "baked_today_projects_to_exact": true,
+      "structured_inner_html": "<ul>\n<li>IMPORTANT INSTANT POT MANEUVER: dig your spoon/spatula/whatever down the side of the pot to the bottom and stir everything around. You need to make sure that there's no onion/gochujang directly against the bottom of the pot--you want it to be immersed in the stock.\n<ul>\n<li>This prevents the IP from detecting stuck ingredients and giving you a burn warning, in which case it refuses to heat up and come to pressure. Then you will have to reopen the pot, probably remove the chicken to access the bottom, and do this, possibly after you came back 45 minutes later expecting dinner to be ready.</li>\n</ul>\n</li>\n</ul>",
+      "structured_projects_to_exact_today": true,
+      "structured_projection_today": "IMPORTANT INSTANT POT MANEUVER: dig your spoon/spatula/whatever down the side of the pot to the bottom and stir everything around. You need to make sure that there's no onion/gochujang directly against the bottom of the pot--you want it to be immersed in the stock. This prevents the IP from detecting stuck ingredients and giving you a burn warning, in which case it refuses to heat up and come to pressure. Then you will have to reopen the pot, probably remove the chicken to access the bottom, and do this, possibly after you came back 45 minutes later expecting dinner to be ready.",
+      "exact_with_point4": "IMPORTANT INSTANT POT MANEUVER: dig your spoon/spatula/whatever down the side of the pot to the bottom and stir everything around. You need to make sure that there's no onion/gochujang directly against the bottom of the pot--you want it to be immersed in the stock.\nThis prevents the IP from detecting stuck ingredients and giving you a burn warning, in which case it refuses to heat up and come to pressure. Then you will have to reopen the pot, probably remove the chicken to access the bottom, and do this, possibly after you came back 45 minutes later expecting dinner to be ready.",
+      "exact_with_point4_located_in_source": true
+    },
+    {
+      "n": 2,
+      "selector": {
+        "exact": "once cook is done, either let pressure release naturally as the pot cools down, or position the vent next to the sink, put a paper towel (even better, a dishtowel) over the steam vent and let it rip the towel will keep most of the broth (potentially a cool color depending on what you made) spray off of your ceiling/walls/cabinets\nyou will have to wipe down your counter for sure\nthis is what you get for fully loading an instant pot I guess you could shrink the batch a bit and not have to deal with this. shooter's choice",
+        "prefix": " the top with something brothy: ",
+        "suffix": "\nLinked from\nGochujang chicken s"
+      },
+      "source_located_today": true,
+      "baked_today_inner_html": "<p>once cook is done, either let pressure release naturally as the pot cools down, or position the vent next to the sink, put a paper towel (even better, a dishtowel) over the steam vent and let it rip the towel will keep most of the broth (potentially a cool color depending on what you made) spray off of your ceiling/walls/cabinets</p>\n<p>you will have to wipe down your counter for sure</p>\n<p>this is what you get for fully loading an instant pot I guess you could shrink the batch a bit and not have to deal with this. shooter&#39;s choice</p>",
+      "baked_today_projects_to_exact": true,
+      "structured_inner_html": "<ul>\n<li>once cook is done, either let pressure release naturally as the pot cools down, or position the vent next to the sink, put a paper towel (even better, a dishtowel) over the steam vent and let it rip\n<ul>\n<li>the towel will keep most of the broth (potentially a cool color depending on what you made) spray off of your ceiling/walls/cabinets</li>\n<li>you will have to wipe down your counter for sure</li>\n<li>this is what you get for fully loading an instant pot\n<ul>\n<li>I guess you could shrink the batch a bit and not have to deal with this. shooter's choice</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>",
+      "structured_projects_to_exact_today": true,
+      "structured_projection_today": "once cook is done, either let pressure release naturally as the pot cools down, or position the vent next to the sink, put a paper towel (even better, a dishtowel) over the steam vent and let it rip the towel will keep most of the broth (potentially a cool color depending on what you made) spray off of your ceiling/walls/cabinets\nyou will have to wipe down your counter for sure\nthis is what you get for fully loading an instant pot I guess you could shrink the batch a bit and not have to deal with this. shooter's choice",
+      "exact_with_point4": "once cook is done, either let pressure release naturally as the pot cools down, or position the vent next to the sink, put a paper towel (even better, a dishtowel) over the steam vent and let it rip\nthe towel will keep most of the broth (potentially a cool color depending on what you made) spray off of your ceiling/walls/cabinets\nyou will have to wipe down your counter for sure\nthis is what you get for fully loading an instant pot\nI guess you could shrink the batch a bit and not have to deal with this. shooter's choice",
+      "exact_with_point4_located_in_source": true
+    }
+  ]
+}
