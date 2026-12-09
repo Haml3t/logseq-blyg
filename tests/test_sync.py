@@ -1247,6 +1247,20 @@ class StructuralPull(unittest.TestCase):
         plan, why = bp.struct_plan(1, "T", kids, ctx(blocks=b), base.replace("my intro\n\n", ""))
         self.assertEqual(plan["removed"], [2])
 
+    def test_dash_paragraphs_vs_one_item_lists(self):
+        # blocks whose text starts with '- ' (a loose list written as paragraphs) stay paragraphs
+        kids = [tnode(2, "intro words here"), tnode(3, "## Tools"), tnode(4, "- [Stew](https://x.org/blyg/f/%s/) good" % ("e" * 26)),
+                tnode(5, "- another one"), tnode(6, "footer paragraph")]
+        base = bp.render(1, "T", kids, ctx(keep_md={1})).body
+        new = base.replace("intro words here", "intro words here, edited").replace("\nfooter paragraph\n", "\n")
+        plan, why = bp.struct_plan(1, "T", kids, ctx(keep_md={1}), new)
+        self.assertIsNone(why, why)
+        self.assertEqual((plan["texts"], plan["place"], plan["removed"]), ([(2, "intro words here, edited")], [], [6]))
+        # a real one-item list under a paragraph stays an item
+        kids = [tnode(2, "para", [tnode(3, "only item")])]
+        plan, why = bp.struct_plan(1, "T", kids, ctx(), "T\n\npara changed\n\n- only item\n")
+        self.assertEqual((plan["texts"], plan["place"]), ([(2, "para changed")], []))
+
     def test_heading_property_kept(self):
         kids = [tnode(2, "Dev logs", heading=2), tnode(3, "body")]
         plan, why = bp.struct_plan(1, "T", kids, ctx(), "T\n\n## Dev logs and more\n\nbody\n")

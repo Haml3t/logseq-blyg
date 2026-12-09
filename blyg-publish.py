@@ -2173,6 +2173,11 @@ def md_units(md):
         if not m:
             out.append({"kind": "para", "depth": -1, "text": chunk.strip()})
             continue
+        if len(lines) == 1 and not m.group(1):
+            # a one-line '- x' chunk is either a paragraph block whose text starts with '- ' or a one-item list:
+            # both render the same; struct_plan picks whichever the current tree has (alt)
+            out.append({"kind": "para", "depth": -1, "text": chunk.strip(), "alt": ("item", 0, chunk.strip()[2:])})
+            continue
         cur = None
         for ln in lines:
             m = re.match(r"^( *)- (.*)$", ln)
@@ -2326,6 +2331,11 @@ def struct_plan(post, title, kids, ctx, new_md, root_src=None, is_page=False, ur
     new = md_units(new_md)
     if not new:
         return None, "Studio text doesn't parse as paragraphs and lists"
+    have = {(u["kind"], u["depth"], u["text"]) for u in old}
+    for u in new:
+        a = u.pop("alt", None)
+        if a and ("para", -1, u["text"]) not in have and a in have:
+            u.update(kind=a[0], depth=a[1], text=a[2])
     mp = align_units(old, new)
     raw = raw_index(kids)
     used = set(mp.values())
