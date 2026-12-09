@@ -248,6 +248,37 @@ def join_section(body, section):
 REF = re.compile(r"(#?)\[\[([^\[\]]+?)\]\]|\(\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)\)")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 LINK = re.compile(r"\[\[\s*([0-9a-z]{20,32})\s*\|\s*([^\]]*?)\s*\]\]")
+ZW = "\u200b"
+# a markdown link to a blyg item page (any blyg: <origin>/t/<id>/ or /f/<id>/) <-> Studio's `[[<id> | label]]`
+ITEM_URL = r"https?://[^\s()\[\]]+?/[tf]/([0-9a-z]{20,32})/"
+MDLINK = re.compile(r"(?<!!)\[([^\[\]\n]+)\]\((" + ITEM_URL + r")\)")
+
+
+def escape_ls(t):
+    """Studio text -> Logseq-safe text: `#word` / `[[` / `((` would become tags/refs, so a zero-width space goes in."""
+    t = t.replace("[[", "[" + ZW + "[").replace("((", "(" + ZW + "(")
+    return re.sub(r"(^|\s)#(?=\w)", "\\1#" + ZW, t)
+
+
+def unescape_ls(t):
+    """Inverse of escape_ls: drops exactly the zero-width spaces it inserted, no others."""
+    t = t.replace("[" + ZW + "[", "[[").replace("(" + ZW + "(", "((")
+    return re.sub(r"(^|\s)#" + ZW + r"(?=\w)", r"\1#", t)
+
+
+def studio_text(t, links=True):
+    """Author text from a Logseq block -> Studio markdown: item-page markdown links become blyg links (unless
+    links=False: the post's Studio text uses such markdown links literally), the pull's zero-width escapes come
+    out. Pure inverse of the pull's link/escape rewrites (round trip is byte-identical)."""
+    if links:
+        t = MDLINK.sub(lambda m: "[[%s | %s]]" % (m.group(3), m.group(1)), t)
+    return unescape_ls(t)
+
+
+def literal_md_links(studio_md):
+    """True if Studio's text itself writes markdown links to item pages: then Logseq markdown links in that post
+    are kept as markdown links on push (not turned into blyg links)."""
+    return bool(MDLINK.search(strip_backlinks(studio_md or "")))
 
 
 def label(title):
@@ -266,10 +297,11 @@ class Ctx:
     (db id, title)} for refs; titles: {db id: title}; decisions: {(post, target): {"decision", "placeholder"}};
     tag_ids: inline #tags to drop (the post tag itself)."""
 
-    def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=()):
+    def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=(), keep_md=()):
         self.posts, self.status = posts or {}, status or {}
         self.ents, self.titles = ents or {}, titles or {}
         self.decisions, self.tag_ids = decisions or {}, set(tag_ids)
+        self.keep_md = set(keep_md)     # posts whose item-page markdown links stay markdown (literal_md_links)
 
 
 class Render:
@@ -319,9 +351,10 @@ def _target(r, post, target, title, ctx, canon_parts, body_parts):
 def conv(r, post, text, ctx):
     """Inline text -> (canon, body). [[uuid]] / ((uuid)) / #[[uuid]] refs resolve via ctx.ents."""
     canon, body, pos, removed = [], [], 0, False
+    links = post not in ctx.keep_md
     for m in REF.finditer(text):
         canon.append(text[pos:m.start()])
-        body.append(text[pos:m.start()])
+        body.append(studio_text(text[pos:m.start()], links))
         pos = m.end()
         key = m.group(3) or (m.group(2) or "").strip()
         ent = ctx.ents.get(key) if UUID.match(key) else ctx.ents.get(key.lower())
@@ -338,7 +371,7 @@ def conv(r, post, text, ctx):
         _target(r, post, tid, title, ctx, canon, body)
         removed = removed or body[n:] == [""]
     canon.append(text[pos:])
-    body.append(text[pos:])
+    body.append(studio_text(text[pos:], links))
     c, b = "".join(canon), "".join(body)
     if removed:
         b = re.sub(r"[ \t]{2,}", " ", b)
@@ -769,13 +802,15 @@ def preview(st, b, item, md):
         % (item.get("kind", "?"), len(md), first, item["id"], b, AGENT, item["id"]))
 
 
-def build(st, ps, status):
-    """Render every post + compute backlink sections (from PUBLIC referrers only)."""
+def build(st, ps, status, items=None):
+    """Render every post + compute backlink sections (from PUBLIC referrers only). items (Studio, by id) tell
+    which posts keep literal item-page markdown links."""
     tr, ents, titles = trees(ps)
     decisions = {(v["post"], v["target"]): v for v in st.get("gate", {}).values()}
-    ctx = Ctx(posts={b: {"title": p["title"], "bid": p.get("bid") or (st["posts"].get(str(b)) or {}).get("id")}
-                     for b, p in ps.items()},
-              status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG})
+    bids = {b: p.get("bid") or (st["posts"].get(str(b)) or {}).get("id") for b, p in ps.items()}
+    keep = {b for b, i in bids.items() if i and i in (items or {}) and literal_md_links(items[i].get("contentMd"))}
+    ctx = Ctx(posts={b: {"title": p["title"], "bid": bids[b]} for b, p in ps.items()},
+              status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep)
     rs = {b: render(b, p["title"], tr.get(b, []), ctx) for b, p in ps.items()}
     return rs, backlinks(rs, ctx, {b: p["title"] for b, p in ps.items()}), ctx
 
@@ -812,7 +847,7 @@ def do_publish(st, b, rec, ps=None, status=None):
         for prec in st["posts"].values():
             if prec.get("published") and prec.get("id"):
                 status[prec["id"]] = "public"
-        rs, sect, _ = build(st, ps, status)
+        rs, sect, _ = build(st, ps, status, {item["id"]: item})
         r = rs.get(b)
         if r and not r.gate and not r.problems and sshash(item.get("contentMd")) == rec.get("studio_hash"):
             md = join_section(r.body, sect.get(b, ""))
@@ -926,8 +961,8 @@ def process(st, b, p, r, sect, items, ps):
     h = shash(r.canon)
     section = sect.get(b, "")
     md = join_section(r.body, section)
-    if r.links or r.nested or any(v.get("post") == b for v in st.get("gate", {}).values()):
-        rec["structured"] = True
+    # recomputed every run (a once-structured post whose tree is flat again may take Studio rewrites again)
+    rec["structured"] = bool(r.links or r.nested or any(v.get("post") == b for v in st.get("gate", {}).values()))
     if rec.get("id") and rec.get("hv") != 2:
         # v1 -> v2 migration: if only the renderer changed (old flat render == recorded hash), adopt silently
         if rec.get("hash") != h and rec.get("hash") == shash(content_v1(b, p["title"])):
@@ -958,14 +993,16 @@ def process(st, b, p, r, sect, items, ps):
     item = items.get(rec["id"])
     if not item or item.get("status") not in ("draft", "public"):
         return
+    converge(rec, item, r, h)
     studio_same = sshash(item.get("contentMd", "")) == rec.get("studio_hash")
     cur_body, cur_sect = split_backlinks(item.get("contentMd", ""))
     if item["status"] == "draft":
         if rec.get("lossy"):
             # Logseq can't hold this text: only the generated backlink section is maintained, on Studio's copy
             if rec.get("hash") != h and rec.get("changed_notice") != h:
-                say(st, "Block %d (%s) came from Studio and has quotes or #tags that Logseq can't hold, so I "
-                        "won't push your Logseq edit over it. Edit it in Studio (that syncs back here)." % (b, rec["id"]))
+                say(st, "Block %d (%s) came from Studio with text Logseq can't hold (a quote, or a link I couldn't "
+                        "resolve), so I won't push your Logseq edit over it. Edit it in Studio (that syncs back "
+                        "here)." % (b, rec["id"]))
                 rec["changed_notice"] = h
             if cur_sect != section and studio_same:
                 if DRY:
@@ -1004,8 +1041,8 @@ def process(st, b, p, r, sect, items, ps):
         if live_sect != section and not item.get("dirty"):
             republish(st, b, rec, item, join_section(live_body, section), backlink_note(live_sect, section))
         if rec.get("hash") != h and rec.get("changed_notice") != h:
-            say(st, "Block %d changed after it was published (%s), but it came from Studio with quotes or #tags "
-                    "Logseq can't hold: edit it in Studio." % (b, rec["published"]))
+            say(st, "Block %d changed after it was published (%s), but it came from Studio with text Logseq can't "
+                    "hold (a quote, or a link I couldn't resolve): edit it in Studio." % (b, rec["published"]))
             rec["changed_notice"] = h
         return
     mode = p["mode"] if p["mode"] in ("manual", "staged", "living") else "manual"
@@ -1072,6 +1109,33 @@ def process(st, b, p, r, sect, items, ps):
         rec.pop(k, None)
 
 
+def same_text(studio_md, body):
+    """Equal up to the final newline (the render always ends with one; Studio's editor drops it on save)."""
+    return (studio_md or "").rstrip("\n") == (body or "").rstrip("\n")
+
+
+def converge(rec, item, r, h):
+    """Both copies already say the same thing (the Logseq render IS the Studio text, byte for byte): adopt that as
+    the sync baseline. Clears `lossy` (nothing was lost) and stale hashes, e.g. after a hand-copied edit or after
+    the renderer learned to round-trip something. Public items only when nothing is staged."""
+    if item.get("status") == "public" and (item.get("dirty") or rec.get("staged_hash")):
+        return False
+    cur = item.get("contentMd")
+    if cur is None or not same_text(strip_backlinks(cur), r.body):
+        return False
+    if item.get("status") == "public" and isinstance(item.get("published"), dict) and \
+            not same_text(strip_backlinks(live_md(item)), r.body):
+        return False
+    new = dict(hash=h, body_hash=shash(r.body), studio_hash=sshash(cur))
+    if all(rec.get(k) == v for k, v in new.items()) and not rec.get("lossy"):
+        return False
+    rec.update(new, lossy=False, revision=item.get("revision", rec.get("revision")))
+    for k in ("changed_notice", "conflict_notice", "studio_notice", "conflict"):
+        rec.pop(k, None)
+    print("block baseline: Logseq and Studio agree on %s; sync state reset (two-way)" % rec["id"])
+    return True
+
+
 def sync(st, only=None, items=None):
     ps = posts()
     if items is None:
@@ -1080,7 +1144,7 @@ def sync(st, only=None, items=None):
         read_answers(st)
     except RuntimeError as e:
         print("answers: %s" % e, file=sys.stderr)
-    rs, sect, _ = build(st, ps, {i: it.get("status") for i, it in items.items()})
+    rs, sect, _ = build(st, ps, {i: it.get("status") for i, it in items.items()}, items)
     for b, p in sorted(ps.items()):
         if (only and b != only) or (ONLY and b not in ONLY):
             continue
@@ -1139,21 +1203,79 @@ def sources(item):
 TRANS = re.compile(r"!?\[\[\s*([0-9a-z]{20,32})\s*(?:\|\s*([^\]]*?))?\s*\]\]")
 
 
-def to_logseq(md, srcs):
+def split_paras(md):
+    return [p.strip() for p in re.split(r"\n\s*\n", md or "") if p.strip()]
+
+
+def to_logseq(md, srcs, urls=None):
+    """Studio markdown -> (Logseq paragraphs, lossy). Inline blyg links `[[id | label]]` become markdown links
+    `[label](<item url>)` when the item's URL is known (urls: id -> url); `#word`, `[[`, `((` get a zero-width
+    space (escape_ls). Both are undone by studio_text() on push, so lossy = the push render of the paragraphs
+    would NOT give back the same paragraphs (quotes, unknown link URLs, odd label spacing...)."""
     md = strip_backlinks(md)
+    urls = urls or {}
+    keep = literal_md_links(md)     # the text writes item-page markdown links itself: those stay, blyg links can't
 
     def rep(mt):
         url_, au = srcs.get(mt.group(1), (None, None))
         lab = (mt.group(2) or "").strip()
         if not mt.group(0).startswith("!"):   # inline [[id | label]] link, not a quote
-            return "%s (%s)" % (lab or "link", url_ or "blyg item %s" % mt.group(1))
+            u = urls.get(mt.group(1)) or url_
+            if not keep and lab and u and re.fullmatch(ITEM_URL, u) and not re.search(r"[\[\]\n]", lab):
+                return "[%s](%s)" % (lab, u)
+            return "%s (%s)" % (lab or "link", u or "blyg item %s" % mt.group(1))
         bits = ["Quoted from", au or "", ("'%s'" % lab) if lab else "", url_ or "(blyg item %s)" % mt.group(1)]
         return " ".join(b for b in bits if b)
-    t = TRANS.sub(rep, md)
-    t2 = re.sub(r"(^|\s)#(?=\w)", "\\1#\u200b", t.replace("[[", "[\u200b[").replace("((", "(\u200b("))
-    lossy = t2 != md
-    paras = [p.strip() for p in re.split(r"\n\s*\n", t2) if p.strip()]
+    paras = split_paras(escape_ls(TRANS.sub(rep, md)))
+    lossy = [studio_text(p, not keep) for p in paras] != split_paras(md)
     return paras, lossy
+
+
+_IMPORTED = {}
+
+
+def item_url_for(iid, items=None, st=None):
+    """Public URL of a blyg item by id: own items (Studio list), then the state cache, then the Studio's imported
+    reading list (other blygs' items it holds; one scan per run). None if unknown."""
+    items = items or {}
+    if iid in items:
+        return url(items[iid])
+    cache = (st or {}).setdefault("link_urls", {}) if st is not None else {}
+    if iid in cache:
+        return cache[iid]
+    if not _IMPORTED.get("_done"):
+        _IMPORTED["_done"] = True
+        cur = None
+        try:
+            for _ in range(200):
+                s, r = call("GET", "/reading/imported?limit=100" + ("&cursor=" + urllib.parse.quote(cur) if cur else ""))
+                if s != 200:
+                    break
+                for e in r.get("items", []):
+                    o, rid, page = (e.get("origin") or "").rstrip("/") + "/", e.get("remoteId"), e.get("page") or ""
+                    u = (o + page.lstrip("/")) if re.fullmatch(r"[tf]/%s/" % re.escape(rid or "-"), page.lstrip("/")) else \
+                        "%s%s/%s/" % (o, "t" if e.get("kind") == "thread" else "f", rid)
+                    _IMPORTED.setdefault(rid, u)
+                cur = (r.get("page") or {}).get("nextCursor")
+                if not cur:
+                    break
+        except Exception as e:   # network trouble: links stay plain text this run (record marked lossy)
+            print("imported scan: %s" % e, file=sys.stderr)
+    u = _IMPORTED.get(iid)
+    if u and st is not None:
+        cache[iid] = u
+    return u
+
+
+def link_urls(md, items=None, st=None):
+    """id -> url for every inline (non-quote) blyg link in md whose URL can be found."""
+    out = {}
+    for m in TRANS.finditer(strip_backlinks(md or "")):
+        if not m.group(0).startswith("!") and m.group(1) not in out:
+            u = item_url_for(m.group(1), items, st)
+            if u:
+                out[m.group(1)] = u
+    return out
 
 
 def et_date(iso):
@@ -1171,7 +1293,8 @@ def source_note(item, srcs):
     if others:
         bits.append("Quotes: " + "; ".join("%s%s" % (u, " (%s)" % a if a else "") for u, a in others) + ".")
     bits.append("Edits in Studio sync here; edits here sync back to drafts only%s." % (
-        "" if not item.get("_lossy") else " when the text has no quotes/#tags (this one has, so they don't)"))
+        "" if not item.get("_lossy") else " when the text has nothing Logseq can't hold, like quotes (this one has, "
+        "so they don't)"))
     return " ".join(bits)
 
 
@@ -1196,9 +1319,9 @@ def canon_hash(st, b, ps=None):
     return shash(rs[b].canon)
 
 
-def pull_new(st, item):
+def pull_new(st, item, items=None):
     srcs = sources(item)
-    paras, lossy = to_logseq(item.get("contentMd", ""), srcs)
+    paras, lossy = to_logseq(item.get("contentMd", ""), srcs, link_urls(item.get("contentMd"), items, st))
     if not paras:
         return
     item["_lossy"] = lossy
@@ -1236,7 +1359,7 @@ def pull_new(st, item):
         jt, b, item.get("status"), paras[0][:60], " " + rec["published"] if rec.get("published") else ""))
 
 
-def pull_update(st, b, rec, item, cur_hash=None):
+def pull_update(st, b, rec, item, cur_hash=None, items=None):
     sh_ = sshash(item.get("contentMd"))
     if item.get("status") == "public" and not rec.get("published"):
         rec["published"] = url(item)
@@ -1262,9 +1385,9 @@ def pull_update(st, b, rec, item, cur_hash=None):
             rec["conflict"] = sh_
         return
     srcs = sources(item)
-    paras, lossy = to_logseq(item.get("contentMd", ""), srcs)
+    paras, lossy = to_logseq(item.get("contentMd", ""), srcs, link_urls(item.get("contentMd"), items, st))
     if DRY:
-        print("would rewrite block", b, "from Studio", item["id"])
+        print("would rewrite block", b, "from Studio", item["id"], "(lossy)" if lossy else "")
         return
     kids = q('[:find [?c ...] :in $ ?p ?ai :where [?c :block/parent ?p] (not [?c :logseq.property/created-from-property _]) '
              '(not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
@@ -1272,8 +1395,7 @@ def pull_update(st, b, rec, item, cur_hash=None):
         L("remove", "block", "--id", str(c))
     L("upsert", "block", "--id", str(b), "--content", paras[0] if paras else "")
     write_children(b, paras[1:])
-    rec.update(studio_hash=sh_, lossy=lossy or rec.get("origin") == "studio" and rec.get("lossy", False),
-               revision=item.get("revision"))
+    rec.update(studio_hash=sh_, lossy=lossy, revision=item.get("revision"))   # recomputed: not sticky
     rec["hash"] = canon_hash(st, b)
     rec.pop("body_hash", None)
     rec.pop("conflict", None)
@@ -1299,11 +1421,11 @@ def pull(st, items=None):
                 if rec.get("studio_hash") and rec["studio_hash"] != sshash(item.get("contentMd")):
                     ps = ps or posts()
                     cur = canon_hash(st, b, ps)
-                pull_update(st, b, rec, item, cur)
+                pull_update(st, b, rec, item, cur, items)
             else:
                 if b:   # block deleted in Logseq: forget the stale record, re-pull
                     st["posts"].pop(str(b), None)
-                pull_new(st, item)
+                pull_new(st, item, items)
         except RuntimeError as e:
             if str(e) != "frozen":
                 print("pull %s: %s" % (item.get("id"), e), file=sys.stderr)

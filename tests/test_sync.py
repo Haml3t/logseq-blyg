@@ -350,6 +350,143 @@ class Modes(unittest.TestCase):
         self.assertEqual(self.fs.items[rec["id"]]["contentMd"], "Title\n\nPrivate page\n")
 
 
+OWN, FOREIGN = "o" * 26, "f" * 26
+OWN_URL = "https://example.org/blyg/t/%s/" % OWN
+FOREIGN_URL = "https://other.example/blyg/f/%s/" % FOREIGN
+
+
+def push_text(paras):
+    """What the push renders for a pulled post (root = first paragraph, one child per further paragraph)."""
+    return bp.render(1, paras[0], [node(p) for p in paras[1:]], ctx()).body
+
+
+class RoundTrip(unittest.TestCase):
+    """Fix 1 + 2: the pull's escapes and link rewrites are undone byte for byte by the push render."""
+
+    def roundtrip(self, md, urls=None):
+        paras, lossy = bp.to_logseq(md, {}, urls)
+        return paras, lossy, push_text(paras)
+
+    def test_hash_words(self):
+        md = "dev log #1: soup\n\nTagged #Recipe and #gut-health, but not a#b or ## heading words\n\n## Heading\n"
+        paras, lossy, back = self.roundtrip(md)
+        self.assertFalse(lossy)
+        self.assertEqual(paras[0], "dev log #\u200b1: soup")
+        self.assertIn("#\u200bRecipe", paras[1])
+        self.assertEqual(back, md)
+
+    def test_brackets_and_parens(self):
+        md = "Literal [[not a link]] and ((also not)) here\n"
+        paras, lossy, back = self.roundtrip(md)
+        self.assertFalse(lossy)
+        self.assertEqual(paras[0], "Literal [\u200b[not a link]] and (\u200b(also not)) here")
+        self.assertEqual(back, md)
+
+    def test_other_zero_width_spaces_kept(self):
+        # a ZWSP the pull did not insert must survive the push (and makes the post lossy, honestly)
+        md = "a\u200bb and #\u200bx\n"
+        paras, lossy, back = self.roundtrip(md)
+        self.assertIn("a\u200bb", back)
+        self.assertTrue(lossy)
+        self.assertEqual(bp.unescape_ls("x\u200by #\u200b1 [\u200b["), "x\u200by #1 [[")
+
+    def test_links_own_and_foreign(self):
+        md = ("For [[%s | the Hackathon]], see [[%s | Blyg for Obsidian]] and [sync](https://github.com/x/y).\n"
+              % (OWN, FOREIGN))
+        urls = {OWN: OWN_URL, FOREIGN: FOREIGN_URL}
+        paras, lossy, back = self.roundtrip(md, urls)
+        self.assertFalse(lossy)
+        self.assertEqual(paras[0], "For [the Hackathon](%s), see [Blyg for Obsidian](%s) and [sync](https://github.com/x/y)."
+                         % (OWN_URL, FOREIGN_URL))
+        self.assertEqual(back, md)
+
+    def test_unknown_link_url_is_lossy(self):
+        paras, lossy, _ = self.roundtrip("see [[%s | X]]\n" % FOREIGN)
+        self.assertTrue(lossy)
+        self.assertEqual(paras[0], "see X (blyg item %s)" % FOREIGN)
+
+    def test_unusual_link_spacing_is_lossy(self):
+        _, lossy, back = self.roundtrip("see [[%s|X]]\n" % FOREIGN, {FOREIGN: FOREIGN_URL})
+        self.assertTrue(lossy)
+        self.assertEqual(back, "see [[%s | X]]\n" % FOREIGN)
+
+    def test_studio_markdown_link_to_item_page_kept(self):
+        # Studio text that writes item-page markdown links itself: they stay markdown links both ways
+        md = "see [X](%s)\n" % FOREIGN_URL
+        paras, lossy = bp.to_logseq(md, {}, {})
+        self.assertFalse(lossy)
+        self.assertTrue(bp.literal_md_links(md))
+        r = bp.render(1, paras[0], [], ctx(keep_md={1}))
+        self.assertEqual(r.body, md)
+        self.assertEqual(bp.render(1, paras[0], [], ctx()).body, "see [[%s | X]]\n" % FOREIGN)
+        # ... and a blyg link in such a post can't be told apart on the way back: lossy
+        _, lossy = bp.to_logseq(md + "\n[[%s | Y]]\n" % OWN, {}, {OWN: OWN_URL})
+        self.assertTrue(lossy)
+
+    def test_quote_still_lossy(self):
+        _, lossy, _ = self.roundtrip("![[%s | Q]]\n\nmine\n" % FOREIGN)
+        self.assertTrue(lossy)
+
+    def test_logseq_authored_refs_and_md_links(self):
+        # refs to post blocks still become blyg links; a hand-written markdown link to an item page does too
+        r = bp.render(1, "T", [node("see [[%s]] and [their post](%s)" % (U1, FOREIGN_URL))], ctx())
+        self.assertEqual(r.body, "T\n\nsee [[%s | Post ten]] and [[%s | their post]]\n" % ("a" * 26, FOREIGN))
+        self.assertEqual(r.canon, "T\n\nsee [[post:10]] and [their post](%s)\n" % FOREIGN_URL)
+        self.assertEqual(r.live, [10])
+
+    def test_label_drops_zwsp(self):
+        self.assertEqual(bp.label("dev log #\u200b1"), "dev log #1")
+
+    def test_item_url_for_own_and_cache(self):
+        items = {OWN: {"id": OWN, "kind": "thread"}}
+        st = {"link_urls": {FOREIGN: FOREIGN_URL}}
+        self.assertEqual(bp.item_url_for(OWN, items, st), bp.SITE + "/t/%s/" % OWN)
+        self.assertEqual(bp.item_url_for(FOREIGN, items, st), FOREIGN_URL)
+
+
+class LossyMigration(unittest.TestCase):
+    """A Studio-made post that the old pull marked lossy: once Logseq renders to the Studio text, it syncs both ways."""
+    setUp, run_one = Modes.setUp, Modes.run_one
+
+    def setup_pulled(self, md, status="draft"):
+        it = self.fs.add("s" * 26, md, status=status, version=1 if status == "public" else 0)
+        paras, _ = bp.to_logseq(md, {}, {FOREIGN: FOREIGN_URL})
+        self.st["posts"]["7"] = {"id": it["id"], "origin": "studio", "lossy": True, "hv": 2, "revision": 1,
+                                 "hash": "old", "body_hash": "old", "studio_hash": "stale", "structured": True,
+                                 "published": "u" if status == "public" else None}
+        return it, paras
+
+    def test_draft_edit_pushes_after_converge(self):
+        md = "dev log #1: soup\n\nsee [[%s | X]] for #Recipe ideas" % FOREIGN     # no final newline, like Studio
+        it, paras = self.setup_pulled(md)
+        title, kids = paras[0], [node(p) for p in paras[1:]]
+        rec = self.run_one(7, title, kids)
+        self.assertFalse(rec["lossy"])
+        self.assertFalse(rec.get("structured"))
+        self.assertEqual(it["revision"], 1)                     # converge wrote nothing
+        self.assertEqual(self.said, [])
+        rec = self.run_one(7, title, kids + [node("A new paragraph about #1.")])
+        self.assertEqual(it["contentMd"], md + "\n\nA new paragraph about #1.\n")
+        self.assertEqual(self.said, [])
+
+    def test_public_converges_without_new_version(self):
+        md = "Notes #1\n\nFor [[%s | X]], see this." % FOREIGN
+        it, paras = self.setup_pulled(md, status="public")
+        rec = self.run_one(7, paras[0], [node(p) for p in paras[1:]])
+        self.assertFalse(rec["lossy"])
+        self.assertEqual((it["version"], it["revision"], it["contentMd"]), (1, 1, md))
+        self.assertEqual([c for c in self.fs.calls if c[0] != "GET"], [])
+        self.assertEqual(self.said, [])
+
+    def test_mismatch_stays_lossy(self):
+        md = "Notes\n\n![[%s | Q]]" % FOREIGN
+        it, paras = self.setup_pulled(md)
+        rec = self.run_one(7, paras[0], [node(p) for p in paras[1:]] + [node("edit")])
+        self.assertTrue(rec["lossy"])
+        self.assertEqual(it["contentMd"], md)
+        self.assertTrue(any("can't hold" in s for s in self.said))
+
+
 class GateAnswers(unittest.TestCase):
     def test_read_answers(self):
         st = {"posts": {}, "gate": {"5:30": {"post": 5, "target": 30, "q": 77, "decision": None, "title": "P"}}}
