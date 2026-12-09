@@ -5,7 +5,9 @@ A Studio manual token with draft read/write (+ publish if you want /publish) is 
 import json, os, sys, urllib.request, urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CFG = json.load(open(os.environ.get("BLYG_CONFIG", os.path.join(HERE, "config.json"))))
+_CANDIDATES = [os.environ.get("BLYG_CONFIG"), os.path.join(HERE, "config.json"),
+               os.path.expanduser("~/.config/logseq-blyg/config.json")]
+CFG = json.load(open(next(p for p in _CANDIDATES if p and os.path.exists(p))))
 BASE = CFG["site"].rstrip("/") + "/api"
 UA = CFG.get("user_agent", "logseq-blyg/0.1 (+https://github.com/Haml3t/logseq-blyg)")  # Cloudflare 403s urllib's default UA
 

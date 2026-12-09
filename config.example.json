@@ -9,7 +9,13 @@
     "ack": "user.property/hermes-ack-XXXXXXXX",
     "publish": "user.property/publish-XXXXXXXX",
     "blyg_id": "user.property/blyg-id-XXXXXXXX",
-    "blyg_url": "user.property/blyg-url-XXXXXXXX"
+    "blyg_url": "user.property/blyg-url-XXXXXXXX",
+    "publish_mode": "user.property/publish-mode-XXXXXXXX",
+    "hold": "user.property/hold-XXXXXXXX",
+    "publish_changes": "user.property/publish-changes-XXXXXXXX",
+    "series": "user.property/series-XXXXXXXX",
+    "post_kind": "user.property/post-kind-XXXXXXXX",
+    "related": "user.property/related-XXXXXXXX"
   },
   "logseq_cmd": "logseq",
   "logseq_ssh_host": null,
@@ -18,5 +24,18 @@
   "state": "~/.local/state/logseq-blyg/state.json",
   "telegram": {
     "chat_id": ""
-  }
+  },
+  "questions": {
+    "parent": null,
+    "tags": []
+  },
+  "series_headings": {
+    "Dev log": "Dev logs",
+    "Module": "Module docs"
+  },
+  "series_hoppers": {},
+  "embed_cmd": null,
+  "living_settle_s": 600,
+  "review_every_s": 1800,
+  "agent_name": "the agent"
 }

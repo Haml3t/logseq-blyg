@@ -1,23 +1,50 @@
 #!/usr/bin/env python3
 """logseq-blyg: two-way sync between a Logseq DB graph and a Blygger Studio blyg. WIP. No LLM.
 
-Logseq side: a block tagged #BlygPost becomes a Studio DRAFT (title = first paragraph, each direct child = one
-more paragraph; Hermes's own #AI-GENERATED children are skipped). While it is a draft, edits in Logseq update the
-draft. Tick the block's `publish` checkbox -> it is published (POST /items/{id}/publish with expectedRevision) and
-`blyg-url` is filled. Telegram side: each new draft gets a preview in the 'Blyg drafts' topic; reply `/publish`
-to the preview (the Hermes session there runs `blyg-publish.py publish <blyg-id>`), or `capture <text>` makes a
-new #BlygPost journal block + draft from a message.
+Logseq side: a block tagged #BlygPost becomes a Studio DRAFT. Rendering (v2, 2026-12-09):
+- root title = first paragraph; each direct child = one more paragraph (`## X` children are headings, as is a
+  child with the `heading` property); the children of a direct child render under it as a nested markdown list.
+  The agent's own #AI-GENERATED blocks and property-value blocks are skipped at every level.
+- an EMBED of another #BlygPost (or a [[ref]] to one) becomes a blyg link `[[<blyg-id> | <post title>]]` once
+  that post is public; until then its title is plain text and the link is 'pending' (it turns into a link, and
+  the referrer is republished, when the target goes public).
+- a [[ref]] / ((ref)) / #[[tag]] to anything that is NOT a #BlygPost holds the whole post (LINK REVIEW GATE):
+  one #Question per (post, target) under the inbox block + one Telegram message. Answer with a reply block under
+  the question containing `placeholder`, `text` or `remove`, or `blyg-publish.py link <post> <target> <choice>`.
+  placeholder = a new #BlygPost 'Placeholder: more about this soon.' on today's journal (related = target),
+  linked instead and published together with the referrer (at once if the referrer is already public);
+  text = the target's title as plain text; remove = drop the link text. Decisions stick (state `gate`).
+- BACKLINKS: every post gets a final `## Linked from` section listing the PUBLIC posts that link to it. It is
+  generated at push time only: stripped on pull (never lands in Logseq) and excluded from content hashes.
+  A backlink-only change on a public post is published automatically with the note 'Linked from: <title>' (any
+  mode); a link that turns live (target published) likewise with 'Linked: <title>'. A backlink republish starts
+  from the LIVE text, so unpublished Logseq/staged edits never leak with it.
 
-Refuses (and says why in the topic): [[links]] / ((refs)) in the text (private titles would leak), empty text.
-Published items are never revised automatically (a revision needs a change note); it posts one notice instead.
+After publish, per-post `publish-mode` (choice manual (default) | staged | living) + checkbox `hold`:
+- manual: Logseq edits to a published post -> one notice, nothing revised (a revision needs a change note).
+- staged (or living + hold): Logseq edits PATCH the public item (Studio 'dirty' = staged, not live) and a review
+  message (word diff vs the live version + proposed change note) goes to the drafts topic, at most one new
+  message per post per 30 min (newer changes edit it). Release with `/publish` (-> `blyg-publish.py publish
+  <id> [--note '...']`) or tick the block's `publish-changes` checkbox (uses the proposed note).
+- living: once the Logseq text has been stable for 10 min -> PATCH + publish with a deterministic note:
+  'Added: <new linked posts>' / 'Edited: <section headings touched>' / 'Updated'.
+Series: a #BlygPost with `series` = hub block and `post-kind` (Dev log | Module) is, once public, embedded under the
+hub's matching heading (config series_headings), added to the series hopper (config series_hoppers), and the
+'Coming soon.' child of that heading is removed. A living hub then republishes itself ('Added: <title>').
+Structured posts (links/embeds/nesting) are not rewritten from Studio edits (one notice instead).
+
+Also: Telegram previews in a 'Blyg drafts' topic, `/publish` replies, `capture <text>`, and the Studio -> Logseq
+pull (posts written in Studio land on their journal day). Refuses empty text and unresolvable [[...]].
 
 Usage: blyg-publish.py [sync]            (cron, every 5 min; prints nothing when idle)
-       blyg-publish.py publish <blyg-id|block-id>
+       blyg-publish.py publish <blyg-id|block-id> [--note '...']   (draft -> public, or release staged changes)
+       blyg-publish.py link <post-block> <target-id> placeholder|text|remove
        blyg-publish.py capture <text>     (new #BlygPost on today's journal + draft + preview)
-       blyg-publish.py --dry-run          (show what sync would do)
-Config: config.json next to this script (or $BLYG_CONFIG); see config.example.json.
-State: config "state" (default ~/.local/state/logseq-blyg/state.json)"""
-import datetime, hashlib, json, os, re, shlex, subprocess, sys, time, urllib.parse, urllib.request
+       blyg-publish.py pull | --dry-run
+Env: BLYG_QUIET=1 (no Telegram, print only), BLYG_ONLY=<block,block> (sync only these posts; no new pulls).
+Config: $BLYG_CONFIG, else config.json next to this script, else ~/.config/logseq-blyg/config.json.
+State: config "state" (default ~/.local/state/logseq-blyg/state.json), flock on <state>.lock."""
+import datetime, difflib, hashlib, json, os, re, shlex, subprocess, sys, time, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -25,27 +52,50 @@ from blyg_api import call, CFG  # noqa: E402
 
 G = CFG["graph"]
 DRY = "--dry-run" in sys.argv
-ARGS = [a for a in sys.argv[1:] if a != "--dry-run"]
+_argv = [a for a in sys.argv[1:] if a != "--dry-run"]
+NOTE_ARG = None
+if "--note" in _argv:
+    _i = _argv.index("--note")
+    NOTE_ARG = _argv[_i + 1] if _i + 1 < len(_argv) else ""
+    del _argv[_i:_i + 2]
+ARGS = _argv
+QUIET = os.environ.get("BLYG_QUIET") == "1"
+ONLY = {int(x) for x in os.environ.get("BLYG_ONLY", "").split(",") if x.strip()}
 STATE = os.path.expanduser(CFG.get("state", "~/.local/state/logseq-blyg/state.json"))
 TAG = CFG["tags"]["post"]            # db id of the #BlygPost tag
 AI = CFG["tags"]["ai_generated"]     # db id of the #AI-GENERATED tag (agent notes, never sent)
 P = CFG["properties"]                # user.property/<name>-<suffix> idents in your graph
 ACK, PUB, BID, BURL = P["ack"], P["publish"], P["blyg_id"], P["blyg_url"]
+MODE, HOLD, PCH = P.get("publish_mode"), P.get("hold"), P.get("publish_changes")
+SERIES, KIND, RELATED = P.get("series"), P.get("post_kind"), P.get("related")
+QCFG = CFG.get("questions", {})      # {"parent": block id, "tags": [tag ids]}
+SERIES_HEADINGS = CFG.get("series_headings", {"Dev log": "Dev logs", "Module": "Module docs"})
+SERIES_HOPPERS = {str(k): v for k, v in CFG.get("series_hoppers", {}).items()}
+EMBED_CMD = CFG.get("embed_cmd")     # e.g. "python3 ~/bin/hl_embed.py" (args: graph parent linked)
 CHAT = str(CFG.get("telegram", {}).get("chat_id", ""))   # empty = no Telegram, print only
 SITE = CFG["site"].rstrip("/")
 TZ = datetime.timezone(datetime.timedelta(hours=CFG.get("utc_offset_hours", 0)))
 LSQ = CFG.get("logseq_cmd", "logseq")                  # e.g. "lsq" or "logseq"
 LSQ_SSH = CFG.get("logseq_ssh_host")                   # run the CLI over ssh on this host, or locally if unset
+AGENT = CFG.get("agent_name", "the agent")              # who runs /publish replies, named in messages
 UA = CFG.get("user_agent", "logseq-blyg/0.1 (+https://github.com/Haml3t/logseq-blyg)")
 FRAGMENT_CAP = 1000
+SETTLE = int(CFG.get("living_settle_s", 600))          # living: publish after the text is stable this long
+REVIEW_EVERY = int(CFG.get("review_every_s", 1800))    # staged: at most one new review message per post per 30 min
+PLACEHOLDER_TEXT = "Placeholder: more about this soon."
+BACKLINK_HEAD = "## Linked from"
+
+
+def sh(cmd):
+    argv = ["ssh", LSQ_SSH, cmd] if LSQ_SSH else ["bash", "-c", cmd]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=300)
 
 
 def L(*a):
     cmd = "HL_JOB=blyg-publish %s " % LSQ + " ".join(shlex.quote(x) for x in a) + " --graph %s -o json" % shlex.quote(G)
     d = {}
     for i in range(3):
-        argv = ["ssh", LSQ_SSH, cmd] if LSQ_SSH else ["bash", "-c", cmd]
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+        r = sh(cmd)
         try:
             d = json.loads(r.stdout or r.stderr)
         except Exception:
@@ -97,8 +147,6 @@ def save(s):
 
 def topic(st):
     if not st.get("topic"):
-        if DRY:
-            return None
         r = tg("createForumTopic", name="Blyg drafts")
         st["topic"] = r["result"]["message_thread_id"]
         save(st)
@@ -110,37 +158,393 @@ def topic(st):
 
 
 def say(st, text):
+    """Print + post to the drafts topic. Returns the Telegram message id (or None)."""
     print(text)
-    if DRY or not CHAT:
+    if DRY or QUIET or not CHAT:
+        return None
+    try:
+        r = tg("sendMessage", message_thread_id=topic(st), text=text, disable_web_page_preview="true")
+        return r.get("result", {}).get("message_id")
+    except Exception as e:
+        print("telegram send failed: %s" % e, file=sys.stderr)
+        return None
+
+
+def tg_edit(mid, text):
+    if DRY or QUIET or not CHAT or not mid:
+        return False
+    try:
+        tg("editMessageText", message_id=mid, text=text, disable_web_page_preview="true")
+        return True
+    except Exception:
+        return False
+
+
+def tg_delete(mid):
+    if DRY or QUIET or not CHAT or not mid:
         return
-    t = topic(st)
-    tg("sendMessage", message_thread_id=t, text=text, disable_web_page_preview="true")
+    try:
+        tg("deleteMessage", message_id=mid)
+    except Exception:
+        pass
 
 
-def posts():
-    rows = q('[:find ?b ?t ?u :in $ ?tag :where [?b :block/tags ?tag] [?b :block/title ?t] [?b :block/updated-at ?u]]',
-             "[%d]" % TAG) or []
-    pub = {r for r in (q('[:find [?b ...] :in $ ?tag :where [?b :block/tags ?tag] [?b :%s true]]' % PUB, "[%d]" % TAG) or [])}
-    return {r[0]: {"title": r[1], "publish": r[0] in pub} for r in rows}
+def today():
+    return datetime.datetime.now(TZ).date()
 
 
-def content(b, title):
-    kids = q('[:find ?c ?o ?t :in $ ?p ?ai :where [?c :block/parent ?p] [?c :block/order ?o] [?c :block/title ?t] '
-             '(not [?c :logseq.property/created-from-property _]) (not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
-    paras = [title.strip()] + [t.strip() for _, _, t in sorted(kids, key=lambda r: r[1]) if t and t.strip()]
-    return "\n\n".join(p for p in paras if p) + "\n", len(kids)
+def stamp():
+    """'Wed Dec 9, 14:05 ET'-style local time for notes."""
+    n = datetime.datetime.now(TZ)
+    return n.strftime("%a %b ") + str(n.day) + n.strftime(", %H:%M") + " " + CFG.get("tz_label", "ET")
 
 
-def problem(md):
-    if not md.strip():
-        return "empty text"
-    if "[[" in md or "((" in md:
-        return "it has [[links]] or ((refs)) (they would leak private page titles); replace them with plain text or URLs"
-    return None
+def shash(md):
+    return hashlib.sha256((md or "").encode()).hexdigest()[:16]
 
 
 def url(item):
     return "%s/%s/%s/" % (SITE, "f" if item.get("kind") == "fragment" else "t", item["id"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# BACKLINK SECTION helpers (pure)
+_BL = re.compile(r"\n\n" + re.escape(BACKLINK_HEAD) + r"\n\n((?:- [^\n]*\n?)+)\s*$")
+
+
+def split_backlinks(md):
+    """-> (body, section). body keeps its trailing newline; section is '' when absent (md returned unchanged)."""
+    md = md or ""
+    m = _BL.search(md)
+    if not m:
+        return md, ""
+    return md[:m.start()].rstrip("\n") + "\n", md[m.start():].strip("\n")
+
+
+def strip_backlinks(md):
+    return split_backlinks(md)[0]
+
+
+def sshash(md):
+    """Studio-content hash with the generated backlink section excluded."""
+    return shash(strip_backlinks(md))
+
+
+def backlink_section(refs):
+    """refs = [(blyg_id, title)] -> markdown section ('' when none)."""
+    if not refs:
+        return ""
+    return BACKLINK_HEAD + "\n\n" + "\n".join("- [[%s | %s]]" % (i, label(t)) for i, t in refs)
+
+
+def join_section(body, section):
+    if not section:
+        return body if (body or "").endswith("\n") else (body or "") + "\n"
+    return (body or "").rstrip("\n") + "\n\n" + section + "\n"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# RENDER (pure; unit-tested in tests/test_sync.py)
+REF = re.compile(r"(#?)\[\[([^\[\]]+?)\]\]|\(\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)\)")
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+LINK = re.compile(r"\[\[\s*([0-9a-z]{20,32})\s*\|\s*([^\]]*?)\s*\]\]")
+
+
+def label(title):
+    """Link label for a post: its first line, zero-width spaces dropped, <= 60 chars at a word boundary."""
+    t = (title or "").replace("\u200b", "").split("\n")[0].strip()
+    t = re.sub(r"\s*#\[\[[^\]]*\]\]", "", t).replace("|", "-").replace("[", "(").replace("]", ")").strip()
+    if len(t) > 60:
+        cut = t[:60].rsplit(" ", 1)[0]
+        t = (cut if len(cut) > 20 else t[:60]).rstrip(" ,;:-") + "..."
+    return t
+
+
+class Ctx:
+    """What the renderer needs to know about the graph + Studio.
+    posts: {block: {"title", "bid"}}; status: {blyg-id: 'public'|'draft'|...}; ents: {uuid or lowercased title:
+    (db id, title)} for refs; titles: {db id: title}; decisions: {(post, target): {"decision", "placeholder"}};
+    tag_ids: inline #tags to drop (the post tag itself)."""
+
+    def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=()):
+        self.posts, self.status = posts or {}, status or {}
+        self.ents, self.titles = ents or {}, titles or {}
+        self.decisions, self.tag_ids = decisions or {}, set(tag_ids)
+
+
+class Render:
+    def __init__(self):
+        self.canon = self.body = ""
+        self.links, self.live, self.pending, self.gate, self.problems = [], [], [], [], []
+        self.nested, self.nkids = False, 0
+
+
+def _post_link(r, target, ctx, canon_parts, body_parts):
+    p = ctx.posts[target]
+    bid = p.get("bid")
+    canon_parts.append("[[post:%d]]" % target)
+    if target not in r.links:
+        r.links.append(target)
+    if bid and ctx.status.get(bid) == "public":
+        body_parts.append("[[%s | %s]]" % (bid, label(p["title"])))
+        if target not in r.live:
+            r.live.append(target)
+    else:
+        body_parts.append(label(p["title"]))
+        if target not in r.pending:
+            r.pending.append(target)
+
+
+def _target(r, post, target, title, ctx, canon_parts, body_parts):
+    """A link to `target` (db id) from `post`: blyg post link, or the review gate for anything else."""
+    if target in ctx.posts:
+        return _post_link(r, target, ctx, canon_parts, body_parts)
+    canon_parts.append("[[ref:%d]]" % target)
+    d = ctx.decisions.get((post, target)) or {}
+    dec = d.get("decision")
+    if dec == "text":
+        body_parts.append(label(title))
+    elif dec == "remove":
+        body_parts.append("")
+    elif dec == "placeholder" and d.get("placeholder") in ctx.posts:
+        _post_link(r, d["placeholder"], ctx, [], body_parts)
+    elif dec == "placeholder":
+        body_parts.append(label(title))      # placeholder block not created yet: plain title meanwhile
+    else:
+        if all(g[0] != target for g in r.gate):
+            r.gate.append((target, title))
+        body_parts.append(label(title))
+
+
+def conv(r, post, text, ctx):
+    """Inline text -> (canon, body). [[uuid]] / ((uuid)) / #[[uuid]] refs resolve via ctx.ents."""
+    canon, body, pos, removed = [], [], 0, False
+    for m in REF.finditer(text):
+        canon.append(text[pos:m.start()])
+        body.append(text[pos:m.start()])
+        pos = m.end()
+        key = m.group(3) or (m.group(2) or "").strip()
+        ent = ctx.ents.get(key) if UUID.match(key) else ctx.ents.get(key.lower())
+        if not ent:
+            r.problems.append("unresolved link %s" % m.group(0))
+            canon.append(m.group(0))
+            body.append(m.group(0))
+            continue
+        tid, title = ent
+        if m.group(1) and tid in ctx.tag_ids:       # inline #BlygPost tag: not content
+            removed = True
+            continue
+        n = len(body)
+        _target(r, post, tid, title, ctx, canon, body)
+        removed = removed or body[n:] == [""]
+    canon.append(text[pos:])
+    body.append(text[pos:])
+    c, b = "".join(canon), "".join(body)
+    if removed:
+        b = re.sub(r"[ \t]{2,}", " ", b)
+        b = re.sub(r" ([,.;:!?)])", r"\1", b)
+    return c.strip(), b.strip()
+
+
+def _node_text(r, post, n, ctx):
+    if n.get("link"):
+        canon, body = [], []
+        _target(r, post, n["link"], ctx.titles.get(n["link"], ""), ctx, canon, body)
+        return "".join(canon), "".join(body)
+    return conv(r, post, n.get("title") or "", ctx)
+
+
+def _heading(n, text):
+    h = n.get("heading")
+    if text and isinstance(h, int) and h > 0 and not re.match(r"^#{1,6} ", text):
+        return "#" * min(h, 6) + " " + text
+    return text
+
+
+def _list(r, post, kids, ctx, depth, cout, bout):
+    for k in kids:
+        if k.get("skip"):
+            continue
+        c, b = _node_text(r, post, k, ctx)
+        ind = "  " * depth
+        if c:
+            cout.append(ind + "- " + c.replace("\n", "\n" + ind + "  "))
+        if b:
+            bout.append(ind + "- " + b.replace("\n", "\n" + ind + "  "))
+        _list(r, post, k.get("children", []), ctx, depth + 1, cout, bout)
+
+
+def render(post, title, children, ctx):
+    """post = block id, title = root title, children = [{title, heading, link, skip, children}] in order.
+    -> Render: canon (status-independent text = what the author wrote; its hash is the Logseq-edit signal),
+    body (markdown sent to Studio, without the backlink section), links/live/pending (post block ids),
+    gate [(target id, title)], problems."""
+    r = Render()
+    c0, b0 = conv(r, post, title.strip(), ctx)
+    cparas, bparas = [c0], [b0]
+    for ch in children:
+        if ch.get("skip"):
+            continue
+        r.nkids += 1
+        if ch.get("link") or any(not k.get("skip") for k in ch.get("children", [])):
+            r.nested = True
+        c, b = _node_text(r, post, ch, ctx)
+        c, b = _heading(ch, c), _heading(ch, b)
+        cl, bl = [], []
+        _list(r, post, ch.get("children", []), ctx, 0, cl, bl)
+        if c or cl:
+            cparas.append("\n\n".join(x for x in [c, "\n".join(cl)] if x))
+        if b or bl:
+            bparas.append("\n\n".join(x for x in [b, "\n".join(bl)] if x))
+    r.canon = "\n\n".join(p for p in cparas if p) + "\n"
+    r.body = "\n\n".join(p for p in bparas if p) + "\n"
+    if not r.body.strip():
+        r.problems.append("empty text")
+    return r
+
+
+def problem(r):
+    return "; ".join(sorted(set(r.problems))) if r.problems else None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# CHANGE NOTES + DIFF (pure)
+def sections(md):
+    """-> {heading: text} ('(intro)' for the part before the first heading)."""
+    out, cur = {"(intro)": ""}, "(intro)"
+    for line in (md or "").split("\n"):
+        m = re.match(r"^#{1,6} (.+)$", line)
+        if m:
+            cur = m.group(1).strip()
+            out.setdefault(cur, "")
+            continue
+        out[cur] = out.get(cur, "") + line + "\n"
+    return {k: v.strip() for k, v in out.items()}
+
+
+def link_ids(md):
+    return [m.group(1) for m in LINK.finditer(md or "")]
+
+
+def cap(s, n=200):
+    return s if len(s) <= n else s[:n - 3].rstrip(" ,") + "..."
+
+
+def auto_note(old_md, new_md):
+    """Deterministic change note for living/staged posts (no LLM)."""
+    old_b, new_b = strip_backlinks(old_md), strip_backlinks(new_md)
+    old_ids = set(link_ids(old_b))
+    added = []
+    for m in LINK.finditer(new_b):
+        if m.group(1) not in old_ids and m.group(2) not in added:
+            added.append(m.group(2))
+    if added:
+        return cap("Added: " + ", ".join(added))
+    so, sn = sections(old_b), sections(new_b)
+    touched = [h for h in sn if so.get(h) != sn[h]] + [h for h in so if h not in sn]
+    named = [h for h in touched if h != "(intro)"]
+    if named:
+        return cap("Edited: " + ", ".join(named))
+    if touched:
+        return "Edited: intro"
+    return "Updated"
+
+
+def backlink_note(old_section, new_section, link_note=""):
+    old = dict(LINK.findall(old_section or ""))
+    added = [t for i, t in LINK.findall(new_section or "") if i not in old]
+    parts = [link_note] if link_note else []
+    if added:
+        parts.append("Linked from: " + ", ".join(added))
+    elif (old_section or "") != (new_section or ""):
+        parts.append("Updated links")
+    return cap("; ".join(parts) or "Updated links")
+
+
+def word_diff(old, new, limit=700):
+    """Compact word-level diff: [-removed-] {+added+} with a few words of context."""
+    a, b = (old or "").split(), (new or "").split()
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal":
+            seg = a[i1:i2]
+            out.append(" ".join(seg) if len(seg) <= 8 else " ".join(seg[:3]) + " ... " + " ".join(seg[-3:]))
+            continue
+        if i2 > i1:
+            out.append("[-" + " ".join(a[i1:i2]) + "-]")
+        if j2 > j1:
+            out.append("{+" + " ".join(b[j1:j2]) + "+}")
+    s = " ".join(x for x in out if x)
+    return s if len(s) <= limit else s[:limit] + " ..."
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# GRAPH READS
+def posts():
+    rows = q('[:find ?b ?t ?u :in $ ?tag :where [?b :block/tags ?tag] [?b :block/title ?t] [?b :block/updated-at ?u]]',
+             "[%d]" % TAG) or []
+
+    def flag(ident):
+        return set(q('[:find [?b ...] :in $ ?tag :where [?b :block/tags ?tag] [?b :%s true]]' % ident, "[%d]" % TAG) or []) if ident else set()
+
+    def choice(ident):
+        return dict(q('[:find ?b ?t :in $ ?tag :where [?b :block/tags ?tag] [?b :%s ?v] [?v :block/title ?t]]' % ident,
+                      "[%d]" % TAG) or []) if ident else {}
+    pub, hold, pch = flag(PUB), flag(HOLD), flag(PCH)
+    mode, kind = choice(MODE), choice(KIND)
+    bids = choice(BID)
+    series = dict(q('[:find ?b ?s :in $ ?tag :where [?b :block/tags ?tag] [?b :%s ?s]]' % SERIES, "[%d]" % TAG) or []) if SERIES else {}
+    pages = dict(q('[:find ?b ?pg :in $ ?tag :where [?b :block/tags ?tag] [?b :block/page ?pg]]', "[%d]" % TAG) or [])
+    return {r[0]: {"title": r[1], "publish": r[0] in pub, "hold": r[0] in hold, "publish_changes": r[0] in pch,
+                   "mode": (mode.get(r[0]) or "manual").lower(), "kind": kind.get(r[0]), "series": series.get(r[0]),
+                   "bid": bids.get(r[0]), "page": pages.get(r[0], r[0])} for r in rows}
+
+
+def trees(ps):
+    """One query for every block on the pages that hold posts -> ({post: children tree}, ents, titles)."""
+    pages = sorted({p["page"] for p in ps.values()})
+    if not pages:
+        return {}, {}, {}
+    rows = q('[:find (pull ?c [:db/id :block/title :block/order :logseq.property/heading {:block/parent [:db/id]} '
+             '{:block/link [:db/id :block/title]} {:block/tags [:db/id]} {:logseq.property/created-from-property [:db/id]} '
+             '{:block/refs [:db/id :block/uuid :block/title]}]) :in $ [?pg ...] :where [?c :block/page ?pg]]',
+             json.dumps([pages])) or []
+    kids, ents, titles = {}, {}, {}
+    for (n,) in rows:
+        tags = {t["db/id"] for t in n.get("block/tags") or []}
+        h = n.get("logseq.property/heading")
+        node = {"id": n["db/id"], "title": n.get("block/title") or "", "order": n.get("block/order") or "",
+                "heading": h if isinstance(h, int) else None, "link": (n.get("block/link") or {}).get("db/id"),
+                "skip": AI in tags or bool(n.get("logseq.property/created-from-property")), "children": []}
+        kids.setdefault((n.get("block/parent") or {}).get("db/id"), []).append(node)
+        if node["link"]:
+            titles[node["link"]] = (n.get("block/link") or {}).get("block/title") or ""
+        for ref in n.get("block/refs") or []:
+            t = ref.get("block/title") or ""
+            ents[ref["block/uuid"]] = (ref["db/id"], t)
+            ents.setdefault(t.lower(), (ref["db/id"], t))
+            titles[ref["db/id"]] = t
+    for lst in kids.values():
+        lst.sort(key=lambda x: x["order"])
+        for x in lst:
+            x["children"] = kids.get(x["id"], [])
+    return {b: kids.get(b, []) for b in ps}, ents, titles
+
+
+def title_of(b):
+    return q('[:find ?t . :in $ ?b :where [?b :block/title ?t]]', "[%d]" % b) or ""
+
+
+def by_blyg_id(bid):
+    return q('[:find ?b . :in $ ?v :where [?b :%s ?x] [?x :block/title ?v]]' % BID, json.dumps([bid]))
+
+
+def content_v1(b, title):
+    """Legacy flat render (root + direct children); used only to migrate pre-v2 state hashes."""
+    kids = q('[:find ?c ?o ?t :in $ ?p ?ai :where [?c :block/parent ?p] [?c :block/order ?o] [?c :block/title ?t] '
+             '(not [?c :logseq.property/created-from-property _]) (not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
+    paras = [title.strip()] + [t.strip() for _, _, t in sorted(kids, key=lambda r: r[1]) if t and t.strip()]
+    return "\n\n".join(p for p in paras if p) + "\n"
 
 
 def note_block(b, text):
@@ -150,113 +554,47 @@ def note_block(b, text):
       "--update-tags", "[%d]" % AI, "--update-properties", "{:%s true}" % ACK)
 
 
-def today():
-    return datetime.datetime.now(TZ).date()
+def set_props(b, edn):
+    if not DRY:
+        L("upsert", "block", "--id", str(b), "--update-properties", edn)
 
 
-def preview(st, b, item, md):
-    first = md.strip().split("\n")[0][:60]
-    say(st, "Draft %s, %d chars. Feed title: '%s'\nblyg-id %s (Logseq block %d)\nReply /publish to post it, or tick "
-            "'publish' on the block. Edits to the Logseq block update the draft until it's published.\n"
-            "(for the agent: on /publish run blyg-publish.py publish %s)"
-        % (item.get("kind", "?"), len(md), first, item["id"], b, item["id"]))
+def journal_title(d):
+    return q('[:find ?t . :in $ ?d :where [?p :block/journal-day ?d] [?p :block/title ?t]]',
+             "[%d]" % (d.year * 10000 + d.month * 100 + d.day))
 
 
-def do_publish(st, b, rec):
-    s, item = call("GET", "/items/%s" % rec["id"])
-    if s != 200:
-        say(st, "Publish failed for block %d: GET item %s %s" % (b, s, str(item)[:200]))
-        return False
-    if item.get("status") == "public" and not item.get("dirty"):
-        rec["published"] = url(item)
-        return True
-    if DRY:
-        print("would publish", rec["id"], "rev", item["revision"])
-        return False
-    s, r = call("POST", "/items/%s/publish" % rec["id"], {"expectedRevision": item["revision"]})
-    if s != 200:
-        say(st, "Publish failed for block %d (%s): %s" % (b, s, str(r)[:300]))
-        return False
-    rec["published"] = url(item)
-    rec["revision"] = r.get("revision", item["revision"])
-    L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
-    note_block(b, "Published (Hermes, %s): %s (version %s)" % (today(), rec["published"], r.get("version")))
-    say(st, "Published: %s" % rec["published"])
-    return True
-
-
-def sync(st, only=None):
-    ps = posts()
-    for b, p in sorted(ps.items()):
-        if only and b != only:
-            continue
-        rec = st["posts"].setdefault(str(b), {})
-        try:
-            md, nkids = content(b, p["title"])
-            h = hashlib.sha256(md.encode()).hexdigest()[:16]
-            bad = problem(md)
-            if bad:
-                if rec.get("refused") != h:
-                    say(st, "Not sending Logseq block %d to the blyg: %s." % (b, bad))
-                    rec["refused"] = h
-                continue
-            rec.pop("refused", None)
-            if not rec.get("id"):
-                kind = "fragment" if len(md) <= FRAGMENT_CAP and nkids == 0 else "thread"
-                if DRY:
-                    print("would create draft", kind, b, md[:60])
-                    continue
-                s, item = call("POST", "/items", {"contentMd": md, "kind": kind})
-                if s not in (200, 201):
-                    say(st, "Draft create failed for block %d (%s): %s" % (b, s, str(item)[:300]))
-                    continue
-                rec.update(id=item["id"], hash=h, revision=item.get("revision"), studio_hash=shash(item.get("contentMd", md)))
-                save(st)
-                L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s"}' % (BID, item["id"]))
-                note_block(b, "Draft (Hermes, %s): Studio draft %s, %s, %d chars. Tick 'publish' or reply /publish in "
-                              "the Blyg drafts topic to post it." % (today(), item["id"], kind, len(md)))
-                preview(st, b, item, md)
-            elif rec.get("published"):
-                if rec.get("hash") != h and rec.get("changed_notice") != h:
-                    say(st, "Block %d changed after it was published (%s). I don't revise published posts on my own "
-                            "(a revision needs a change note): reply here with what to do." % (b, rec["published"]))
-                    rec["changed_notice"] = h
-            elif rec.get("hash") != h and rec.get("lossy"):
-                if rec.get("changed_notice") != h:   # pulled text with quotes/#tags: pushing would drop them
-                    say(st, "Block %d (%s) came from Studio and has quotes or #tags that Logseq can't hold, so I "
-                            "won't push your Logseq edit over it. Edit it in Studio (that syncs back here)." % (b, rec["id"]))
-                    rec["changed_notice"] = h
-            elif rec.get("hash") != h:
-                s, item = call("GET", "/items/%s" % rec["id"])
-                if s == 200 and item.get("status") == "draft" and not DRY:
-                    s2, r = call("PATCH", "/items/%s" % rec["id"], {"contentMd": md, "expectedRevision": item["revision"]})
-                    if s2 == 200:
-                        rec.update(hash=h, revision=r.get("revision"), studio_hash=shash(r.get("contentMd", md)))
-                        print("updated draft", rec["id"], "from block", b)
-                    else:
-                        say(st, "Draft update failed for block %d (%s): %s" % (b, s2, str(r)[:300]))
-                elif s == 200 and item.get("status") == "public":
-                    rec["published"] = url(item)
-            if p["publish"] and rec.get("id") and not rec.get("published"):
-                do_publish(st, b, rec)
-        except RuntimeError as e:
-            if str(e) != "frozen":
-                print("block %d: %s" % (b, e), file=sys.stderr)
-        save(st)
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# PULL (Studio -> Logseq, 2026-11-24): posts written in Studio (or edited there) come back into the graph.
-# - A Studio item with no state record becomes a #BlygPost block on the journal day it was created (ET): first
-#   paragraph = the block, one child per further paragraph, blyg-id set, plus an #AI-GENERATED 'From Studio'
-#   child (reply-to / quoted sources). The fast lane then ingests it like any journal note (links, objects).
-# - Blyg transclusions (![[id | label]]) and #words would become Logseq pages/tags, so they are rewritten to plain
-#   text + URL; such records are marked `lossy` and Logseq edits are never pushed back over them.
-# - Studio text changed (studio_hash) and the Logseq copy untouched since the last sync -> Logseq is rewritten.
-#   Both changed -> one conflict notice in Blyg drafts, nothing written.
-# - Published in Studio -> blyg-url + publish ticked + 'Published' note on the block.
-def shash(md):
-    return hashlib.sha256((md or "").encode()).hexdigest()[:16]
+def new_child(parent_page=None, parent_id=None, text="", tags=(), props_edn=None):
+    """Create a block, then re-find it by parent + exact title (the CLI can return a wrong id or a bare block) and
+    re-apply tags/props. Returns the db id."""
+    a = ["upsert", "block", "--content", text]
+    a += ["--target-page", parent_page] if parent_page else ["--target-id", str(parent_id), "--pos", "last-child"]
+    if tags:
+        a += ["--update-tags", json.dumps(list(tags))]
+    if props_edn:
+        a += ["--update-properties", props_edn]
+    L(*a)
+    if parent_page:   # journal pages: title '2026-12-08' but name 'dec 8th, 2026' -> try both
+        rows = []
+        for attr, val in (("name", parent_page.lower()), ("title", parent_page)):
+            rows += q('[:find ?b ?t :in $ ?n :where [?p :block/%s ?n] [?b :block/page ?p] [?b :block/parent ?p] [?b :block/title ?t]]'
+                      % attr, json.dumps([val])) or []
+    else:
+        rows = q('[:find ?b ?t :in $ ?p :where [?b :block/parent ?p] [?b :block/title ?t]]', "[%d]" % parent_id) or []
+    cand = [r[0] for r in rows if (r[1] or "").strip() == text.strip()]
+    if not cand and "[[" in text:   # refs are stored as written ([[uuid]]); fall back to a prefix match
+        cand = [r[0] for r in rows if (r[1] or "").strip()[:40] == text.strip()[:40]]
+    if not cand:
+        raise RuntimeError("new block not found: %s" % text[:60])
+    b = max(cand)
+    have = set(q('[:find [?t ...] :in $ ?b :where [?b :block/tags ?t]]', "[%d]" % b) or [])
+    if tags and not set(tags) <= have:
+        L("upsert", "block", "--id", str(b), "--update-tags", json.dumps(list(tags)))
+    if props_edn:
+        L("upsert", "block", "--id", str(b), "--update-properties", props_edn)
+    if "[[" in text:   # refs can drop when content + tags go in one call: re-send the content
+        L("upsert", "block", "--id", str(b), "--content", text)
+    return b
 
 
 def studio_items():
@@ -272,6 +610,511 @@ def studio_items():
     return out
 
 
+def get_item(i):
+    s, item = call("GET", "/items/%s" % i)
+    if s != 200:
+        raise RuntimeError("GET item %s: %s %s" % (i, s, str(item)[:200]))
+    return item
+
+
+def live_md(item):
+    pub = item.get("published")
+    if isinstance(pub, dict) and pub.get("contentMd") is not None:
+        return pub["contentMd"]
+    return item.get("contentMd", "") if item.get("status") == "public" else ""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# STUDIO WRITES
+def patch(rec, item, md):
+    """PATCH the working copy (draft, or a public item's staged copy)."""
+    if item.get("contentMd") == md:
+        return item["revision"]
+    s, r = call("PATCH", "/items/%s" % item["id"], {"contentMd": md, "expectedRevision": item["revision"]})
+    if s != 200:
+        raise RuntimeError("PATCH %s: %s %s" % (item["id"], s, str(r)[:200]))
+    item["revision"], item["contentMd"] = r.get("revision", item["revision"] + 1), md
+    rec.update(revision=item["revision"], studio_hash=sshash(md))
+    return item["revision"]
+
+
+def release(rec, item, note):
+    """POST /items/{id}/publish (item must carry its current revision)."""
+    body = {"expectedRevision": item["revision"]}
+    if note:
+        body["note"] = note
+    s, r = call("POST", "/items/%s/publish" % item["id"], body)
+    if s != 200:
+        raise RuntimeError("publish %s: %s %s" % (item["id"], s, str(r)[:300]))
+    item["revision"] = r.get("revision", item["revision"])
+    item["status"] = "public"
+    rec.update(revision=item["revision"], studio_hash=sshash(item.get("contentMd", "")), published=url(item))
+    return r
+
+
+def republish(st, b, rec, item, md, note, restore=None, tell=True):
+    """Make `md` the live version with `note`. restore = working-copy text to put back afterwards (staged edits)."""
+    if DRY:
+        print("would republish %s (block %d) note=%r%s" % (item["id"], b, note, " (then restore staged copy)" if restore else ""))
+        return None
+    patch(rec, item, md)
+    r = release(rec, item, note)
+    rec["body_hash"] = shash(strip_backlinks(md))
+    if restore and restore != md:
+        patch(rec, item, restore)
+    if tell:
+        say(st, "Republished %s (version %s): %s" % (rec.get("published"), r.get("version"), note))
+    return r
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# LINK REVIEW GATE
+def gkey(post, target):
+    return "%d:%d" % (post, target)
+
+
+def ask(st, post, ptitle, target, ttitle):
+    g = st.setdefault("gate", {})
+    k = gkey(post, target)
+    if k in g:
+        return
+    if DRY:
+        print("would ask link question for post %d -> %d (%s)" % (post, target, label(ttitle)))
+        return
+    qb = None
+    if QCFG.get("parent"):
+        puid = q('[:find ?u . :in $ ?b :where [?b :block/uuid ?u]]', "[%d]" % post)
+        tuid = q('[:find ?u . :in $ ?b :where [?b :block/uuid ?u]]', "[%d]" % target)
+        text = ("Blyg link review: post [[%s]] links to [[%s]], which isn't a blyg post, so the post is on hold. "
+                "Reply under this with placeholder (new placeholder post, linked), text (its title as plain text) "
+                "or remove (drop the link text).") % (puid, tuid)
+        props = "{:%s true%s}" % (ACK, " :%s [%d %d]" % (RELATED, post, target) if RELATED else "")
+        qb = new_child(parent_id=QCFG["parent"], text=text, tags=QCFG.get("tags", []), props_edn=props)
+        try:
+            L("upsert", "task", "--id", str(qb), "--status", "todo")
+        except RuntimeError as e:
+            print("question status: %s" % e, file=sys.stderr)
+    g[k] = {"post": post, "target": target, "title": ttitle, "q": qb, "asked": int(time.time()), "decision": None}
+    save(st)
+    g[k]["msg"] = say(st, (
+        "Holding blyg post '%s' (Logseq block %d): it links to '%s' (block %d), which isn't a blyg post. "
+        "Choose: placeholder (I make a placeholder post and link it), text (plain title), or remove (drop the "
+        "link text). Answer under the question in Logseq%s, or for %s:\n"
+        "blyg-publish.py link %d %d placeholder\nblyg-publish.py link %d %d text\nblyg-publish.py link %d %d remove")
+        % (label(ptitle), post, label(ttitle), target, " (block %d)" % qb if qb else "", AGENT, post, target, post, target, post, target))
+
+
+CHOICE = re.compile(r"\b(placeholder|text|remove)\b", re.I)
+
+
+def read_answers(st):
+    """The author's untagged reply under an open link question -> decision; question Done; reply acked."""
+    open_q = {v["q"]: k for k, v in st.get("gate", {}).items() if v.get("q") and not v.get("decision")}
+    if not open_q:
+        return
+    rows = q('[:find ?q ?c ?t :in $ [?q ...] :where [?c :block/parent ?q] [?c :block/title ?t] '
+             '(not [?c :block/tags _]) (not [?c :logseq.property/created-from-property _])]', json.dumps([sorted(open_q)])) or []
+    for qb, c, t in sorted(rows, key=lambda r: r[1]):
+        k = open_q.get(qb)
+        m = CHOICE.search(t or "")
+        if not k or not m or st["gate"][k].get("decision"):
+            continue
+        decide(st, k, m.group(1).lower(), reply=c)
+
+
+def make_placeholder(st, k):
+    """New #BlygPost on today's journal standing in for a non-post link target (related = target)."""
+    g = st["gate"][k]
+    jt = journal_title(today())
+    if not jt:
+        raise RuntimeError("today's journal page not found")
+    props = "{:%s true%s}" % (ACK, " :%s [%d]" % (RELATED, g["target"]) if RELATED else "")
+    pb = new_child(parent_page=jt, text=label(g["title"]) or "Placeholder", tags=[TAG], props_edn=props)
+    g["placeholder"] = pb
+    save(st)
+    new_child(parent_id=pb, text=PLACEHOLDER_TEXT)
+    st["posts"].setdefault(str(pb), {})["placeholder_for"] = k
+    print("placeholder post block %d for %s" % (pb, k))
+    return pb
+
+
+def decide(st, k, choice, reply=None):
+    g = st["gate"][k]
+    if DRY:
+        print("would record link decision %s = %s" % (k, choice))
+        return
+    if choice == "placeholder" and not g.get("placeholder"):
+        make_placeholder(st, k)
+    g.update(decision=choice, decided=int(time.time()))
+    save(st)
+    if g.get("q"):
+        try:
+            L("upsert", "task", "--id", str(g["q"]), "--status", "done")
+        except RuntimeError as e:
+            print("question done: %s" % e, file=sys.stderr)
+        note_block(g["q"], "Applied (Hermes, %s): %s%s." % (
+            stamp(), choice, " -> placeholder post block %d" % g["placeholder"] if g.get("placeholder") else ""))
+    if reply:
+        set_props(reply, "{:%s true}" % ACK)
+    print("link %s: %s" % (k, choice))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# SYNC (Logseq -> Studio)
+def preview(st, b, item, md):
+    first = md.strip().split("\n")[0][:60]
+    say(st, "Draft %s, %d chars. Feed title: '%s'\nblyg-id %s (Logseq block %d)\nReply /publish to post it, or tick "
+            "'publish' on the block. Edits to the Logseq block update the draft until it's published.\n"
+            "(for %s: on /publish run blyg-publish.py publish %s)"
+        % (item.get("kind", "?"), len(md), first, item["id"], b, AGENT, item["id"]))
+
+
+def build(st, ps, status):
+    """Render every post + compute backlink sections (from PUBLIC referrers only)."""
+    tr, ents, titles = trees(ps)
+    decisions = {(v["post"], v["target"]): v for v in st.get("gate", {}).values()}
+    ctx = Ctx(posts={b: {"title": p["title"], "bid": p.get("bid") or (st["posts"].get(str(b)) or {}).get("id")}
+                     for b, p in ps.items()},
+              status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG})
+    rs = {b: render(b, p["title"], tr.get(b, []), ctx) for b, p in ps.items()}
+    return rs, backlinks(rs, ctx, {b: p["title"] for b, p in ps.items()}), ctx
+
+
+def backlinks(rs, ctx, titles):
+    back = {}
+    for b, r in rs.items():
+        bid = ctx.posts[b]["bid"]
+        if not bid or ctx.status.get(bid) != "public" or r.gate or r.problems:
+            continue
+        for t in r.live:
+            back.setdefault(t, []).append((bid, titles[b], b))
+    return {t: backlink_section([(i, ti) for i, ti, _ in sorted(v, key=lambda x: x[2])]) for t, v in back.items()}
+
+
+def do_publish(st, b, rec, ps=None, status=None):
+    """Draft -> public (the author's act). Publishes pending placeholder posts first, re-renders so their links resolve."""
+    item = get_item(rec["id"])
+    if item.get("status") == "public" and not item.get("dirty"):
+        rec["published"] = url(item)
+        return True
+    if item.get("status") == "public":       # staged changes: release them
+        return publish_staged(st, b, rec, item, NOTE_ARG)
+    for g in st.get("gate", {}).values():    # placeholders chosen for this post's links go out with it
+        if g.get("post") == b and g.get("decision") == "placeholder" and g.get("placeholder"):
+            prec = st["posts"].get(str(g["placeholder"])) or {}
+            if not prec.get("id"):
+                print("block %d: placeholder %d has no draft yet; publishing next run" % (b, g["placeholder"]))
+                return False
+            if not prec.get("published"):
+                do_publish(st, g["placeholder"], prec)
+    if ps is not None and not DRY:
+        status = dict(status or {})
+        for prec in st["posts"].values():
+            if prec.get("published") and prec.get("id"):
+                status[prec["id"]] = "public"
+        rs, sect, _ = build(st, ps, status)
+        r = rs.get(b)
+        if r and not r.gate and not r.problems and sshash(item.get("contentMd")) == rec.get("studio_hash"):
+            md = join_section(r.body, sect.get(b, ""))
+            if md != item.get("contentMd"):
+                patch(rec, item, md)
+                rec["body_hash"] = shash(r.body)
+    if DRY:
+        print("would publish", rec["id"], "rev", item["revision"])
+        return False
+    try:
+        r = release(rec, item, None)
+    except RuntimeError as e:
+        say(st, "Publish failed for block %d: %s" % (b, e))
+        return False
+    set_props(b, '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
+    note_block(b, "Published (Hermes, %s): %s (version %s)" % (stamp(), rec["published"], r.get("version")))
+    say(st, "Published: %s" % rec["published"])
+    return True
+
+
+def publish_staged(st, b, rec, item, note=None):
+    note = note or (rec.get("review") or {}).get("note") or auto_note(live_md(item), item.get("contentMd", ""))
+    if DRY:
+        print("would publish staged changes of %s with note %r" % (item["id"], note))
+        return False
+    r = release(rec, item, note)
+    rec["body_hash"] = shash(strip_backlinks(item.get("contentMd", "")))
+    if rec.get("staged_hash"):
+        rec["hash"] = rec.pop("staged_hash")
+    mid = (rec.pop("review", None) or {}).get("msg")
+    note_block(b, "Published changes (Hermes, %s): version %s, note '%s'." % (stamp(), r.get("version"), note))
+    msg = "Published version %s of %s with note '%s'." % (r.get("version"), rec["published"], note)
+    if not tg_edit(mid, msg):
+        say(st, msg)
+    else:
+        print(msg)
+    return True
+
+
+def series_add(st, b, p, item, ps):
+    """A public series post: embed under the hub heading, add to the hopper, drop 'Coming soon.'."""
+    rec = st["posts"][str(b)]
+    hub = p["series"]
+    if rec.get("series_added") == hub or hub not in ps:
+        return
+    head = SERIES_HEADINGS.get(p.get("kind") or "")
+    if not head:
+        return
+    if DRY:
+        print("would add block %d to series %d under '%s'" % (b, hub, head))
+        return
+    kids = q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % hub) or []
+    hb = next((c for c, t in kids if re.sub(r"^#+\s*", "", t or "").strip().lower() == head.lower()), None)
+    if not hb:
+        hb = new_child(parent_id=hub, text="## " + head)
+    have = q('[:find ?c . :in $ ?p ?l :where [?c :block/parent ?p] [?c :block/link ?l]]', "[%d %d]" % (hb, b))
+    if not have and EMBED_CMD:
+        r = sh("%s %s %d %d" % (EMBED_CMD, shlex.quote(G), hb, b))
+        if r.returncode != 0:
+            raise RuntimeError("embed failed: %s" % (r.stdout + r.stderr)[-300:])
+    for c, t in q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % hb) or []:
+        if (t or "").strip().lower() == "coming soon.":
+            L("remove", "block", "--id", str(c))
+    hop = SERIES_HOPPERS.get(str(hub))
+    if hop and rec.get("hopper") != hop:
+        s, r = call("PUT", "/hoppers/%s/items/~own/%s" % (hop, item["id"]))
+        if s in (200, 201, 204):
+            rec["hopper"] = hop
+        else:
+            print("hopper add %s: %s %s" % (item["id"], s, str(r)[:200]), file=sys.stderr)
+    rec["series_added"] = hub
+    print("series: block %d added to hub %d (%s)" % (b, hub, head))
+
+
+def review(st, b, p, rec, item):
+    """Staged changes waiting: one review message per post per REVIEW_EVERY, edited in place in between."""
+    live, work = live_md(item), item.get("contentMd", "")
+    note = auto_note(live, work)
+    diff = word_diff(strip_backlinks(live), strip_backlinks(work))
+    text = ("Staged changes on '%s' (%s), not live yet.\nDiff vs live: %s\nProposed change note: %s\n"
+            "Reply /publish to release them with that note, or /publish <your note>; or tick 'publish-changes' on "
+            "block %d.\n(for %s: blyg-publish.py publish %s [--note '...'])"
+            % (label(p["title"]), rec.get("published"), diff, note, b, AGENT, rec["id"]))
+    rv = rec.get("review") or {}
+    if rv.get("text") == text:
+        return
+    now = time.time()
+    if rv.get("msg") and now - rv.get("at", 0) < REVIEW_EVERY and tg_edit(rv["msg"], text):
+        rv.update(text=text, note=note)
+        print(text)
+    else:
+        if rv.get("msg"):
+            tg_delete(rv["msg"])
+        rv = {"msg": say(st, text), "at": now, "text": text, "note": note}
+    rec["review"] = rv
+
+
+def process(st, b, p, r, sect, items, ps):
+    rec = st["posts"].setdefault(str(b), {})
+    bad = problem(r)
+    if bad:
+        if rec.get("refused") != shash(r.canon):
+            say(st, "Not sending Logseq block %d to the blyg: %s." % (b, bad))
+            rec["refused"] = shash(r.canon)
+        return
+    rec.pop("refused", None)
+    if r.gate:
+        for t, title in r.gate:
+            ask(st, b, p["title"], t, title)
+        return
+    h = shash(r.canon)
+    section = sect.get(b, "")
+    md = join_section(r.body, section)
+    if r.links or r.nested or any(v.get("post") == b for v in st.get("gate", {}).values()):
+        rec["structured"] = True
+    if rec.get("id") and rec.get("hv") != 2:
+        # v1 -> v2 migration: if only the renderer changed (old flat render == recorded hash), adopt silently
+        if rec.get("hash") != h and rec.get("hash") == shash(content_v1(b, p["title"])):
+            rec["hash"] = h
+        rec["hv"] = 2
+    if rec.get("id") and "body_hash" not in rec and rec.get("hash") == h:
+        rec["body_hash"] = shash(r.body)       # baseline: what's in Studio now counts as this render
+    if not rec.get("id"):
+        if p.get("bid"):   # block already carries a blyg-id (state lost/overwritten): never mint a second draft
+            print("block %d has blyg-id %s but no state record; not creating a draft" % (b, p["bid"]), file=sys.stderr)
+            return
+        kind = "fragment" if len(md) <= FRAGMENT_CAP and r.nkids == 0 else "thread"
+        if DRY:
+            print("would create draft", kind, b, md[:60])
+            return
+        s, item = call("POST", "/items", {"contentMd": md, "kind": kind})
+        if s not in (200, 201):
+            say(st, "Draft create failed for block %d (%s): %s" % (b, s, str(item)[:300]))
+            return
+        rec.update(id=item["id"], hash=h, hv=2, body_hash=shash(r.body), revision=item.get("revision"),
+                   studio_hash=sshash(item.get("contentMd", md)))
+        save(st)
+        set_props(b, '{:%s "%s"}' % (BID, item["id"]))
+        note_block(b, "Draft (Hermes, %s): Studio draft %s, %s, %d chars. Tick 'publish' or reply /publish in "
+                      "the Blyg drafts topic to post it." % (stamp(), item["id"], kind, len(md)))
+        preview(st, b, item, md)
+        return
+    item = items.get(rec["id"])
+    if not item or item.get("status") not in ("draft", "public"):
+        return
+    studio_same = sshash(item.get("contentMd", "")) == rec.get("studio_hash")
+    cur_body, cur_sect = split_backlinks(item.get("contentMd", ""))
+    if item["status"] == "draft":
+        if rec.get("lossy"):
+            # Logseq can't hold this text: only the generated backlink section is maintained, on Studio's copy
+            if rec.get("hash") != h and rec.get("changed_notice") != h:
+                say(st, "Block %d (%s) came from Studio and has quotes or #tags that Logseq can't hold, so I "
+                        "won't push your Logseq edit over it. Edit it in Studio (that syncs back here)." % (b, rec["id"]))
+                rec["changed_notice"] = h
+            if cur_sect != section and studio_same:
+                if DRY:
+                    print("would update backlinks on draft", rec["id"])
+                else:
+                    patch(rec, get_item(rec["id"]), join_section(cur_body, section))
+                    print("backlinks updated on draft", rec["id"])
+        elif rec.get("hash") != h or rec.get("body_hash") != shash(r.body) or cur_sect != section:
+            if not studio_same:
+                if rec.get("hash") != h and rec.get("conflict_notice") != h:
+                    say(st, "Block %d (%s) was edited in both Logseq and Studio since the last sync, so I didn't "
+                            "push either way. Tell me which copy to keep." % (b, rec["id"]))
+                    rec["conflict_notice"] = h
+                # else: a Studio-only edit; the pull handles it
+            elif DRY:
+                print("would update draft", rec["id"], "from block", b)
+            else:
+                patch(rec, get_item(rec["id"]), md)
+                rec.update(hash=h, body_hash=shash(r.body))
+                print("updated draft", rec["id"], "from block", b)
+        if p["publish"] and not rec.get("published"):
+            do_publish(st, b, rec, ps, {i: it.get("status") for i, it in items.items()})
+        return
+    # ---------------- public item ----------------
+    if not rec.get("published"):
+        rec["published"] = url(item)
+    if p.get("series"):
+        series_add(st, b, p, item, ps)
+    if item.get("dirty") and "published" not in item:
+        item = get_item(rec["id"])      # the list endpoint has no live version; a dirty item needs it
+    live = live_md(item)
+    live_body, live_sect = split_backlinks(live)
+    if not studio_same and not rec.get("staged_hash"):
+        return      # edited/published in Studio since our last sync: the pull deals with it first
+    if rec.get("lossy"):
+        if live_sect != section and not item.get("dirty"):
+            republish(st, b, rec, item, join_section(live_body, section), backlink_note(live_sect, section))
+        if rec.get("hash") != h and rec.get("changed_notice") != h:
+            say(st, "Block %d changed after it was published (%s), but it came from Studio with quotes or #tags "
+                    "Logseq can't hold: edit it in Studio." % (b, rec["published"]))
+            rec["changed_notice"] = h
+        return
+    mode = p["mode"] if p["mode"] in ("manual", "staged", "living") else "manual"
+    if mode == "living" and p["hold"]:
+        mode = "staged"
+    if rec.get("hash") == h and not rec.get("staged_hash"):
+        # no author edits since the live version: links that turned live / backlink changes -> auto republish
+        body_changed = rec.get("body_hash") not in (None, shash(r.body))
+        if body_changed or section != live_sect:
+            old_ids = set(link_ids(live_body))
+            added = [m.group(2) for m in LINK.finditer(r.body) if m.group(1) not in old_ids]
+            ln = ("Linked: " + ", ".join(added)) if added else ("Updated links" if body_changed else "")
+            note = backlink_note(live_sect, section, ln) if section != live_sect else cap(ln)
+            newmd = md if body_changed else join_section(live_body, section)
+            republish(st, b, rec, item, newmd, note)
+        rec.pop("settle", None)
+        return
+    # author edits pending (Logseq differs from what's live)
+    if section != live_sect:
+        restore = item.get("contentMd") if item.get("dirty") else None
+        republish(st, b, rec, item, join_section(live_body, section), backlink_note(live_sect, section),
+                  restore=join_section(strip_backlinks(restore), section) if restore else None)
+        if DRY:
+            return
+        item = get_item(rec["id"])
+        live = live_md(item)
+    if mode == "manual":
+        if rec.get("changed_notice") != h:
+            say(st, "Block %d changed after it was published (%s). It's in manual mode, so I don't revise it on "
+                    "my own: reply here with what to do, or set publish-mode to staged or living." % (b, rec["published"]))
+            rec["changed_notice"] = h
+        return
+    if mode == "staged":
+        if rec.get("staged_hash") != h or item.get("contentMd") != md:
+            if DRY:
+                print("would stage changes on", rec["id"])
+                return
+            patch(rec, get_item(rec["id"]), md)
+            rec["staged_hash"] = h
+            item = get_item(rec["id"])
+        if p["publish_changes"]:
+            publish_staged(st, b, rec, item, NOTE_ARG)
+            set_props(b, "{:%s false}" % PCH)
+            return
+        review(st, b, p, rec, item)
+        return
+    # living
+    s = rec.get("settle")
+    now = time.time()
+    if not s or s[0] != h:
+        rec["settle"] = [h, now]
+        print("living: block %d changed, publishing once it has been stable for %ds" % (b, SETTLE))
+        return
+    if now - s[1] < SETTLE:
+        return
+    note = auto_note(live, md)
+    if DRY:
+        print("would publish living post", rec["id"], "note", note)
+        return
+    republish(st, b, rec, get_item(rec["id"]), md, note)
+    rec.update(hash=h, body_hash=shash(r.body))
+    tg_edit((rec.get("review") or {}).get("msg"), "Released by living mode (hold off) with note '%s'." % note)
+    for k in ("settle", "staged_hash", "review"):
+        rec.pop(k, None)
+
+
+def sync(st, only=None, items=None):
+    ps = posts()
+    if items is None:
+        items = {i["id"]: i for i in studio_items()}
+    try:
+        read_answers(st)
+    except RuntimeError as e:
+        print("answers: %s" % e, file=sys.stderr)
+    rs, sect, _ = build(st, ps, {i: it.get("status") for i, it in items.items()})
+    for b, p in sorted(ps.items()):
+        if (only and b != only) or (ONLY and b not in ONLY):
+            continue
+        try:
+            process(st, b, p, rs[b], sect, items, ps)
+        except RuntimeError as e:
+            if str(e) != "frozen":
+                print("block %d: %s" % (b, e), file=sys.stderr)
+        save(st)
+    # placeholders chosen while the referrer is already public: publish them now (the author chose it)
+    for g in st.get("gate", {}).values():
+        if g.get("decision") == "placeholder" and g.get("placeholder") and (not ONLY or g["post"] in ONLY):
+            ref = st["posts"].get(str(g["post"])) or {}
+            prec = st["posts"].get(str(g["placeholder"])) or {}
+            if ref.get("published") and prec.get("id") and not prec.get("published"):
+                try:
+                    do_publish(st, g["placeholder"], prec)
+                except RuntimeError as e:
+                    print("placeholder %s: %s" % (g["placeholder"], e), file=sys.stderr)
+                save(st)
+    return items
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# PULL (Studio -> Logseq): posts written in Studio (or edited there) come back into the graph.
+# - A Studio item with no state record becomes a #BlygPost block on the journal day it was created: first
+#   paragraph = the block, one child per further paragraph, blyg-id set, plus an #AI-GENERATED 'From Studio'
+#   child (reply-to / quoted sources).
+# - Blyg transclusions (![[id | label]]) and #words would become Logseq pages/tags, so they are rewritten to plain
+#   text + URL; such records are marked `lossy` and Logseq edits are never pushed back over them.
+# - The generated '## Linked from' section is stripped first and never lands in Logseq.
+# - Studio text changed (studio_hash) and the Logseq copy untouched since the last sync -> Logseq is rewritten,
+#   except for structured posts (links/embeds/nesting live in the Logseq tree): one notice instead.
+#   Both changed -> one conflict notice, nothing written.
 def sources(item):
     """id -> (url, author) for transcluded / stubbed items, from stubOf and the public item JSON."""
     m = {}
@@ -297,11 +1140,13 @@ TRANS = re.compile(r"!?\[\[\s*([0-9a-z]{20,32})\s*(?:\|\s*([^\]]*?))?\s*\]\]")
 
 
 def to_logseq(md, srcs):
-    lossy = False
+    md = strip_backlinks(md)
 
     def rep(mt):
         url_, au = srcs.get(mt.group(1), (None, None))
         lab = (mt.group(2) or "").strip()
+        if not mt.group(0).startswith("!"):   # inline [[id | label]] link, not a quote
+            return "%s (%s)" % (lab or "link", url_ or "blyg item %s" % mt.group(1))
         bits = ["Quoted from", au or "", ("'%s'" % lab) if lab else "", url_ or "(blyg item %s)" % mt.group(1)]
         return " ".join(b for b in bits if b)
     t = TRANS.sub(rep, md)
@@ -314,10 +1159,6 @@ def to_logseq(md, srcs):
 def et_date(iso):
     d = datetime.datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
     return d.astimezone(TZ).date()
-
-
-def by_blyg_id(bid):
-    return q('[:find ?b . :in $ ?v :where [?b :%s ?x] [?x :block/title ?v]]' % BID, json.dumps([bid]))
 
 
 def source_note(item, srcs):
@@ -337,6 +1178,22 @@ def source_note(item, srcs):
 def write_children(b, paras):
     for p in paras:
         L("upsert", "block", "--target-id", str(b), "--pos", "last-child", "--content", p)
+    # Body paragraphs synced from Studio are the post itself, not notes for the agent: ack them so the
+    # graph monitor doesn't relist each one. Ack-only writes on untagged blocks go to the gate's acks file.
+    if paras:
+        kids = q('[:find [?c ...] :in $ ?p ?ai :where [?c :block/parent ?p] (not [?c :logseq.property/created-from-property _]) '
+                 '(not [?c :block/tags ?ai])]', "[%d %d]" % (b, AI)) or []
+        for c in kids:
+            L("upsert", "block", "--id", str(c), "--update-properties", "{:%s true}" % ACK)
+
+
+def canon_hash(st, b, ps=None):
+    """Current canon hash of a post block (status-independent)."""
+    ps = ps or posts()
+    if b not in ps:
+        return None
+    rs, _, _ = build(st, {b: ps[b]}, {})
+    return shash(rs[b].canon)
 
 
 def pull_new(st, item):
@@ -346,8 +1203,7 @@ def pull_new(st, item):
         return
     item["_lossy"] = lossy
     d = et_date(item["created"])
-    jt = q('[:find ?t . :in $ ?d :where [?p :block/journal-day ?d] [?p :block/title ?t]]',
-           "[%d]" % (d.year * 10000 + d.month * 100 + d.day))
+    jt = journal_title(d)
     if DRY:
         print("would pull", item["id"], item["status"], "->", jt, paras[0][:60], "(lossy)" if lossy else "")
         return
@@ -367,42 +1223,43 @@ def pull_new(st, item):
         L("upsert", "block", "--id", str(b), "--update-tags", "[%d]" % TAG, "--update-properties", '{:%s "%s"}' % (BID, item["id"]))
     rec = st["posts"].setdefault(str(b), {})
     rec.update(id=item["id"], origin="studio", lossy=lossy, revision=item.get("revision"),
-               studio_hash=shash(item.get("contentMd")))
+               studio_hash=sshash(item.get("contentMd")), hv=2)
     save(st)
     write_children(b, paras[1:])
     note_block(b, source_note(item, srcs))
     if item.get("status") == "public":
         rec["published"] = url(item)
         L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
-    rec["hash"] = shash(content(b, title_of(b))[0])
+    rec["hash"] = canon_hash(st, b)
     save(st)
     say(st, "Pulled from Studio into Logseq (journal %s, block %d): %s '%s'%s" % (
         jt, b, item.get("status"), paras[0][:60], " " + rec["published"] if rec.get("published") else ""))
 
 
-def title_of(b):
-    return q('[:find ?t . :in $ ?b :where [?b :block/title ?t]]', "[%d]" % b) or ""
-
-
-def pull_update(st, b, rec, item):
-    sh = shash(item.get("contentMd"))
+def pull_update(st, b, rec, item, cur_hash=None):
+    sh_ = sshash(item.get("contentMd"))
     if item.get("status") == "public" and not rec.get("published"):
         rec["published"] = url(item)
         if not DRY:
             L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
-            note_block(b, "Published (Hermes, %s, seen in Studio): %s (version %s)" % (today(), rec["published"], item.get("version")))
+            note_block(b, "Published (Hermes, %s, seen in Studio): %s (version %s)" % (stamp(), rec["published"], item.get("version")))
             say(st, "Published in Studio: %s (Logseq block %d updated)" % (rec["published"], b))
     if not rec.get("studio_hash"):
-        rec["studio_hash"] = sh          # baseline for records made before the pull existed
+        rec["studio_hash"] = sh_          # baseline for records made before the pull existed
         return
-    if rec["studio_hash"] == sh:
+    if rec["studio_hash"] == sh_:
         return
-    md, _ = content(b, title_of(b))
-    if shash(md) != rec.get("hash"):
-        if rec.get("conflict") != sh:
+    if rec.get("structured"):
+        if rec.get("studio_notice") != sh_:
+            say(st, "Block %d (%s) was edited in Studio, but it's built from a Logseq tree (links/embeds/lists), so I "
+                    "don't rewrite Logseq from Studio. Copy the edit into Logseq; the next sync pushes it back." % (b, rec["id"]))
+            rec["studio_notice"] = sh_
+        return
+    if cur_hash is not None and cur_hash != rec.get("hash"):
+        if rec.get("conflict") != sh_:
             say(st, "Conflict on block %d (%s): changed in both Studio and Logseq. Nothing synced; tell me which "
                     "side wins." % (b, rec["id"]))
-            rec["conflict"] = sh
+            rec["conflict"] = sh_
         return
     srcs = sources(item)
     paras, lossy = to_logseq(item.get("contentMd", ""), srcs)
@@ -415,23 +1272,34 @@ def pull_update(st, b, rec, item):
         L("remove", "block", "--id", str(c))
     L("upsert", "block", "--id", str(b), "--content", paras[0] if paras else "")
     write_children(b, paras[1:])
-    rec.update(studio_hash=sh, lossy=lossy or rec.get("origin") == "studio" and rec.get("lossy", False),
+    rec.update(studio_hash=sh_, lossy=lossy or rec.get("origin") == "studio" and rec.get("lossy", False),
                revision=item.get("revision"))
-    rec["hash"] = shash(content(b, title_of(b))[0])
+    rec["hash"] = canon_hash(st, b)
+    rec.pop("body_hash", None)
     rec.pop("conflict", None)
     say(st, "Studio edit synced into Logseq block %d (%s)." % (b, rec["id"]))
 
 
-def pull(st):
+def pull(st, items=None):
     byid = {rec.get("id"): int(b) for b, rec in st["posts"].items() if rec.get("id")}
     ignore = set(st.get("pull_ignore", []))
-    for item in studio_items():
+    if items is None:
+        items = {i["id"]: i for i in studio_items()}
+    ps = None
+    for item in items.values():
         if item.get("status") not in ("draft", "public") or item["id"] in ignore:
             continue
+        b = byid.get(item["id"])
+        if ONLY and (not b or b not in ONLY):
+            continue
         try:
-            b = byid.get(item["id"])
             if b and title_of(b):
-                pull_update(st, b, st["posts"][str(b)], item)
+                rec = st["posts"][str(b)]
+                cur = None
+                if rec.get("studio_hash") and rec["studio_hash"] != sshash(item.get("contentMd")):
+                    ps = ps or posts()
+                    cur = canon_hash(st, b, ps)
+                pull_update(st, b, rec, item, cur)
             else:
                 if b:   # block deleted in Logseq: forget the stale record, re-pull
                     st["posts"].pop(str(b), None)
@@ -451,14 +1319,39 @@ def find_block(st, key):
     return None
 
 
+def lock(wait):
+    """One run at a time: two overlapping runs during a graph-worker outage once both pulled the same Studio items
+    (duplicate journal blocks + bogus new drafts). Cron sync skips if held; manual commands wait."""
+    import fcntl
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    fh = open(STATE + ".lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        sys.exit(0)
+    return fh
+
+
 def main():
-    st = load()
     cmd = ARGS[0] if ARGS else "sync"
+    _lk = lock(wait=cmd != "sync")
+    st = load()
     if cmd == "sync":
         sync(st)
-        pull(st)
+        pull(st)        # fresh item list: the sync's own PATCHes must not look like Studio edits
     elif cmd == "pull":
         pull(st)
+    elif cmd == "link" and len(ARGS) == 4:
+        post, target, choice = int(ARGS[1]), int(ARGS[2]), ARGS[3].lower()
+        if choice not in ("placeholder", "text", "remove"):
+            sys.exit("choice must be placeholder, text or remove")
+        k = gkey(post, target)
+        if k not in st.setdefault("gate", {}):
+            st["gate"][k] = {"post": post, "target": target, "title": title_of(target), "q": None,
+                             "asked": int(time.time()), "decision": None}
+        decide(st, k, choice)
+        save(st)
+        sync(st, only=post)
     elif cmd == "publish" and len(ARGS) > 1:
         b = find_block(st, ARGS[1])
         if not b:   # a Studio draft made elsewhere: publish it directly
@@ -468,10 +1361,20 @@ def main():
             if DRY:
                 print("would publish Studio item", item["id"], item["status"], "rev", item["revision"])
                 return
-            s, r = call("POST", "/items/%s/publish" % item["id"], {"expectedRevision": item["revision"]})
-            msg = "Published: %s" % url(item) if s == 200 else "Publish failed (%s): %s" % (s, str(r)[:300])
-            say(st, msg)
+            body = {"expectedRevision": item["revision"]}
+            if NOTE_ARG:
+                body["note"] = NOTE_ARG
+            s, r = call("POST", "/items/%s/publish" % item["id"], body)
+            say(st, "Published: %s" % url(item) if s == 200 else "Publish failed (%s): %s" % (s, str(r)[:300]))
             return
+        rec = st["posts"].get(str(b), {})
+        if rec.get("id"):
+            item = get_item(rec["id"])
+            if item.get("status") == "public" and item.get("dirty"):
+                publish_staged(st, b, rec, item, NOTE_ARG)
+                save(st)
+                print("published staged changes", rec.get("published"))
+                return
         if not DRY:
             L("upsert", "block", "--id", str(b), "--update-properties", "{:%s true}" % PUB)
         sync(st, only=b)
@@ -479,9 +1382,7 @@ def main():
         print("published" if rec.get("published") else "NOT published", rec.get("published", ""))
     elif cmd == "capture" and len(ARGS) > 1:
         text = " ".join(ARGS[1:]).strip()
-        d = today()
-        jt = q('[:find ?t . :in $ ?d :where [?p :block/journal-day ?d] [?p :block/title ?t]]',
-               "[%d]" % (d.year * 10000 + d.month * 100 + d.day))
+        jt = journal_title(today())
         if not jt:
             sys.exit("today's journal page not found")
         if DRY:
