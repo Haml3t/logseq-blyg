@@ -54,8 +54,19 @@ Studio owns ids, versions, feeds and mentions.
   (a post with child blocks is always a thread), a draft target can't be quoted (so the sync waits), the quote
   is a snapshot of the target's version at the referrer's publish (a newer target version needs a republish of
   the referrer), and nesting works: if A quotes B and B quotes C and D, A's page shows C and D inside B inside A.
-  Embeds of non-post blocks go through the link review gate, like refs.
-- **Link review gate (privacy guard).** A `[[ref]]` or embed of anything that is *not* a `#BlygPost` holds the post. You get
+- **Inline embeds (publish a block's subtree).** A native embed of a block that is *not* a `#BlygPost` puts that
+  block and its whole subtree into the post at that spot, rendered exactly as if those blocks were written there
+  (same headings, lists and nesting; the embed block's own children follow). Embedding is your opt-in to publish
+  that content, so it skips the link review gate; refs (`[[uuid]]` / `((uuid))`) to non-post blocks still go
+  through it. Embeds inside the embedded subtree resolve the same way (post = quote, other block = inline);
+  agent notes and property blocks in it are skipped; a cycle, or more than `embed_depth` (config, default 8)
+  nested inline embeds, refuses the post. A `heading` property on the embed block makes the inlined block a heading
+  (style a section for the post without touching the source). Edits to the source blocks update the post like any
+  other edit (drafts, staged, living), because the inlined text is part of the content hash. A Studio edit inside
+  inlined text can't be mapped back: you get one notice. Example: a recipe post is one `#BlygPost` on the recipe's
+  page whose children embed the page's sections (Summary, Ingredients, Method, ...), so the post is the page text,
+  word for word, and follows every edit.
+- **Link review gate (privacy guard).** A `[[ref]]` (or a page embed) of anything that is *not* a `#BlygPost` holds the post. You get
   one question (in the graph and in Telegram) per post + target, with three answers that stick:
   `placeholder` (a small placeholder post is created, linked, and published with the referrer), `text` (the
   target's title as plain text) or `remove` (drop the link text). Answer in a reply block under the question or
@@ -81,8 +92,8 @@ Studio owns ids, versions, feeds and mentions.
 
 ## What we're building next (the point of the project)
 
-Done (2026-12): links between shared notes become blyg links (refs) or transclusions (embeds), links to private
-notes go through a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
+Done (2026-12): links between shared notes become blyg links (refs) or transclusions (embeds), embeds of other
+blocks publish their subtree inline, links to private notes go through a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
 Still open:
 
 1. **Partial quotes and quote refresh.** Embeds quote the whole post. Quoting a passage (`![[id]]` + a `>` block)
@@ -105,7 +116,7 @@ The design notes and prior-art survey are in [`docs/research/`](docs/research/).
 - `blyg-publish.py`: the sync. `sync` (the default, run by cron), `pull`, `publish <blyg-id|block-id> [--note ..]`,
   `link <post> <target> placeholder|text|remove`, `capture <text>`, `--dry-run`. Env `BLYG_QUIET=1` (print only),
   `BLYG_ONLY=<block,...>` (limit a run to some posts, for testing).
-- `tests/test_sync.py`: offline unit tests (render, transclusions, backlinks, modes, link gate, series) against a
+- `tests/test_sync.py`: offline unit tests (render, transclusions, inline embeds, backlinks, modes, link gate, series) against a
   fake Studio.
 - `blyg_api.py`: a tiny Studio REST client (`python3 blyg_api.py GET /items`).
 - `config.example.json`: copy it to `config.json` and fill it in.

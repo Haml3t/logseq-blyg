@@ -13,7 +13,16 @@ Logseq side: a block tagged #BlygPost becomes a Studio DRAFT. Rendering (v2, 202
   Until then it renders exactly like a pending link (plain title, same place); the referrer is republished
   ('Quoted: <title>') when the target goes public. Studio resolves quotes in threads only and pins the target's
   version at the referrer's publish; a quoted post that itself quotes others shows them nested.
-  Embeds of non-post blocks go through the link review gate, as refs do. A state record with
+  A native EMBED of a NON-post block INLINES that block and its whole subtree at that spot, rendered exactly as if
+  those blocks were the post's own children there (same headings/lists/nesting; the embed block's own children
+  follow the embedded ones; a `heading` property on the embed block makes the inlined block a heading, so a section
+  can be styled for the post without touching the source). Embedding into a post is the author's opt-in to publish
+  that content. Embeds inside
+  the inlined subtree resolve the same way (post -> transclusion, non-post -> inline); #AI-GENERATED and
+  property-value blocks in it are skipped; a cycle or more than `embed_depth` (config, default 8) nested inline
+  embeds refuses the post. The inlined text is part of the canon, so editing the source blocks updates the post
+  (drafts, staged, living). A Studio edit inside an inlined region can't be mapped back: one notice (structured).
+  Embeds of pages (and refs [[...]]/((...)) to non-post blocks) still go through the link review gate. A state record with
   `legacy_embeds: true` keeps rendering its embeds as links (escape hatch for a public post whose text must not
   change; no record needed it at the switch, since the only post embeds were the hub's, migrated to ref blocks).
 - a [[ref]] / ((ref)) / #[[tag]] to anything that is NOT a #BlygPost holds the whole post (LINK REVIEW GATE):
@@ -99,6 +108,7 @@ LSQ_SSH = CFG.get("logseq_ssh_host")                   # run the CLI over ssh on
 AGENT = CFG.get("agent_name", "the agent")              # who runs /publish replies, named in messages
 UA = CFG.get("user_agent", "logseq-blyg/0.1 (+https://github.com/Haml3t/logseq-blyg)")
 FRAGMENT_CAP = 1000
+EMBED_DEPTH = int(CFG.get("embed_depth", 8))           # max nested inline embeds of non-post blocks
 SETTLE = int(CFG.get("living_settle_s", 600))          # living: publish after the text is stable this long
 REVIEW_EVERY = int(CFG.get("review_every_s", 1800))    # staged: at most one new review message per post per 30 min
 PLACEHOLDER_TEXT = "Placeholder: more about this soon."
@@ -314,16 +324,18 @@ class Ctx:
     """What the renderer needs to know about the graph + Studio.
     posts: {block: {"title", "bid"}}; status: {blyg-id: 'public'|'draft'|...}; ents: {uuid or lowercased title:
     (db id, title)} for refs; titles: {db id: title}; decisions: {(post, target): {"decision", "placeholder"}};
-    tag_ids: inline #tags to drop (the post tag itself)."""
+    tag_ids: inline #tags to drop (the post tag itself); blocks: {db id: node} for every non-post block an embed may
+    inline (node = {id, title, heading, link, skip, children})."""
 
     def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=(), keep_md=(),
-                 quotes=None, legacy_embeds=()):
+                 quotes=None, legacy_embeds=(), blocks=None):
         self.posts, self.status = posts or {}, status or {}
         self.ents, self.titles = ents or {}, titles or {}
         self.decisions, self.tag_ids = decisions or {}, set(tag_ids)
         self.keep_md = set(keep_md)     # posts whose item-page markdown links stay markdown (literal_md_links)
         self.quotes = quotes or {}      # {post: {shash(src): shash(text shown at pull)}} (state posts[].quotes)
         self.legacy_embeds = set(legacy_embeds)   # posts (state `legacy_embeds`) whose embeds still render as links
+        self.blocks = blocks or {}      # non-post blocks by db id (with children): native embeds of these inline
 
 
 class Render:
@@ -332,6 +344,7 @@ class Render:
         self.links, self.live, self.pending, self.gate, self.problems = [], [], [], [], []
         self.nested, self.nkids = False, 0
         self.quote_edits = []           # blocks holding a Studio quote whose Logseq text was edited since the pull
+        self.inlined = []               # non-post blocks whose subtree was inlined by a native embed
 
 
 def _post_link(r, target, ctx, canon_parts, body_parts):
@@ -430,6 +443,47 @@ def _quote(r, post, n, title, c, ctx):
     return c, src.strip()
 
 
+def _expand(r, post, nodes, ctx, path, depth):
+    """Inline native embeds of NON-post blocks: the embed node becomes a copy of the embedded block whose children
+    are the embedded block's subtree followed by the embed node's own children, exactly as if they had been written
+    there. Recurses into the inlined subtree (path = embedded ids on this chain: cycle guard; depth cap)."""
+    out = []
+    for n in nodes:
+        lk = n.get("link")
+        if n.get("skip"):
+            out.append(n)
+            continue
+        if not lk or lk in ctx.posts or lk not in ctx.blocks:
+            out.append(dict(n, children=_expand(r, post, n.get("children", []), ctx, path, depth)) if n.get("children") else n)
+            continue
+        if lk in path:
+            r.problems.append("embed cycle at block %d" % lk)
+            continue
+        if depth >= EMBED_DEPTH:
+            r.problems.append("embeds nested deeper than %d at block %d" % (EMBED_DEPTH, lk))
+            continue
+        t = ctx.blocks[lk]
+        if lk not in r.inlined:
+            r.inlined.append(lk)
+        own = _expand(r, post, n.get("children", []), ctx, path, depth)
+        if t.get("skip"):                 # an agent note / property block: nothing to inline; the embed's children stay
+            out.extend(own)
+            continue
+        # the embed block's own `heading` property styles the inlined block (the source block stays untouched)
+        v = {"id": t.get("id", lk), "title": t.get("title") or "", "heading": n.get("heading") or t.get("heading"),
+             "link": t.get("link"),
+             "skip": False, "inline": True, "children": list(t.get("children", []))}
+        if v["link"]:                     # embed of an embed: resolve the chain one level further
+            got = _expand(r, post, [v], ctx, path | {lk}, depth + 1)
+            if got:
+                got[-1] = dict(got[-1], children=got[-1].get("children", []) + own)
+            out.extend(got)
+            continue
+        v["children"] = _expand(r, post, v["children"], ctx, path | {lk}, depth + 1) + own
+        out.append(v)
+    return out
+
+
 def _node_text(r, post, n, ctx):
     """-> (canon, body); body of a live transclusion starts with '![['."""
     if n.get("link"):
@@ -490,6 +544,8 @@ def render(post, title, children, ctx, root_src=None):
     body (markdown sent to Studio, without the backlink section), links/live/pending (post block ids),
     gate [(target id, title)], problems."""
     r = Render()
+    if ctx.blocks:
+        children = _expand(r, post, children, ctx, frozenset([post]), 0)
     c0, b0 = conv(r, post, title.strip(), ctx)
     if root_src:
         c0, b0 = _quote(r, post, {"src": root_src, "id": post}, title, c0, ctx)
@@ -510,6 +566,8 @@ def render(post, title, children, ctx, root_src=None):
             cparas.append("\n\n".join(x for x in [c, "\n".join(cl)] if x))
         if b or bl:
             bparas.append("\n\n".join(x for x in [b, _join_list(bl)] if x))
+    if r.inlined:
+        r.nested = True                   # inlined text maps to blocks outside the post: structured for the pull
     r.canon = "\n\n".join(p for p in cparas if p) + "\n"
     r.body = "\n\n".join(p for p in bparas if p) + "\n"
     if not r.body.strip():
@@ -628,35 +686,53 @@ def posts():
 
 
 def trees(ps):
-    """One query for every block on the pages that hold posts -> ({post: children tree}, ents, titles)."""
+    """One query for every block on the pages that hold posts (plus the pages of non-post blocks their native embeds
+    point at, repeated for embeds inside those) -> ({post: children tree}, ents, titles, {db id: node})."""
     pages = sorted({p["page"] for p in ps.values()})
     if not pages:
-        return {}, {}, {}
-    rows = q('[:find (pull ?c [:db/id :block/title :block/order :logseq.property/heading {:block/parent [:db/id]} '
-             '{:block/link [:db/id :block/title]} {:block/tags [:db/id]} {:logseq.property/created-from-property [:db/id]} '
-             '{:block/refs [:db/id :block/uuid :block/title]}%s]) :in $ [?pg ...] :where [?c :block/page ?pg]]'
-             % (" {:%s [:block/title]}" % BSRC if BSRC else ""), json.dumps([pages])) or []
-    kids, ents, titles = {}, {}, {}
-    for (n,) in rows:
-        tags = {t["db/id"] for t in n.get("block/tags") or []}
-        h = n.get("logseq.property/heading")
-        node = {"id": n["db/id"], "title": n.get("block/title") or "", "order": n.get("block/order") or "",
-                "heading": h if isinstance(h, int) else None, "link": (n.get("block/link") or {}).get("db/id"),
-                "skip": AI in tags or bool(n.get("logseq.property/created-from-property")), "children": [],
-                "src": (n.get(BSRC) or {}).get("block/title") if BSRC and isinstance(n.get(BSRC), dict) else None}
-        kids.setdefault((n.get("block/parent") or {}).get("db/id"), []).append(node)
-        if node["link"]:
-            titles[node["link"]] = (n.get("block/link") or {}).get("block/title") or ""
-        for ref in n.get("block/refs") or []:
-            t = ref.get("block/title") or ""
-            ents[ref["block/uuid"]] = (ref["db/id"], t)
-            ents.setdefault(t.lower(), (ref["db/id"], t))
-            titles[ref["db/id"]] = t
+        return {}, {}, {}, {}
+    kids, ents, titles, nodes = {}, {}, {}, {}
+
+    def fetch(pgs):
+        rows = q('[:find (pull ?c [:db/id :block/title :block/order :logseq.property/heading {:block/parent [:db/id]} '
+                 '{:block/link [:db/id :block/title]} {:block/tags [:db/id]} {:logseq.property/created-from-property [:db/id]} '
+                 '{:block/refs [:db/id :block/uuid :block/title]}%s]) :in $ [?pg ...] :where [?c :block/page ?pg]]'
+                 % (" {:%s [:block/title]}" % BSRC if BSRC else ""), json.dumps([pgs])) or []
+        for (n,) in rows:
+            tags = {t["db/id"] for t in n.get("block/tags") or []}
+            h = n.get("logseq.property/heading")
+            node = {"id": n["db/id"], "title": n.get("block/title") or "", "order": n.get("block/order") or "",
+                    "heading": h if isinstance(h, int) else None, "link": (n.get("block/link") or {}).get("db/id"),
+                    "skip": AI in tags or bool(n.get("logseq.property/created-from-property")), "children": [],
+                    "src": (n.get(BSRC) or {}).get("block/title") if BSRC and isinstance(n.get(BSRC), dict) else None}
+            if node["id"] in nodes:
+                continue
+            nodes[node["id"]] = node
+            kids.setdefault((n.get("block/parent") or {}).get("db/id"), []).append(node)
+            if node["link"]:
+                titles[node["link"]] = (n.get("block/link") or {}).get("block/title") or ""
+            for ref in n.get("block/refs") or []:
+                t = ref.get("block/title") or ""
+                ents[ref["block/uuid"]] = (ref["db/id"], t)
+                ents.setdefault(t.lower(), (ref["db/id"], t))
+                titles[ref["db/id"]] = t
+    fetch(pages)
+    seen = set(pages)
+    for _ in range(EMBED_DEPTH + 1):     # embedded blocks on other pages (and embeds inside those)
+        want = sorted({n["link"] for n in nodes.values() if n["link"] and n["link"] not in nodes and n["link"] not in ps})
+        if not want:
+            break
+        more = sorted({pg for _, pg in (q('[:find ?b ?pg :in $ [?b ...] :where [?b :block/page ?pg]]',
+                                          json.dumps([want])) or [])} - seen)
+        if not more:
+            break                         # page embeds (no :block/page) stay unresolved -> link review gate
+        seen |= set(more)
+        fetch(more)
     for lst in kids.values():
         lst.sort(key=lambda x: x["order"])
         for x in lst:
             x["children"] = kids.get(x["id"], [])
-    return {b: kids.get(b, []) for b in ps}, ents, titles
+    return {b: kids.get(b, []) for b in ps}, ents, titles, {i: n for i, n in nodes.items() if i not in ps}
 
 
 def title_of(b):
@@ -900,7 +976,7 @@ def preview(st, b, item, md):
 
 def context(st, ps, status, items=None):
     """-> (trees {post: children}, Ctx). items (Studio, by id) tell which posts keep literal item-page md links."""
-    tr, ents, titles = trees(ps)
+    tr, ents, titles, blocks = trees(ps)
     decisions = {(v["post"], v["target"]): v for v in st.get("gate", {}).values()}
     bids = {b: p.get("bid") or (st["posts"].get(str(b)) or {}).get("id") for b, p in ps.items()}
     keep = {b for b, i in bids.items() if i and i in (items or {}) and literal_md_links(items[i].get("contentMd"))}
@@ -908,7 +984,7 @@ def context(st, ps, status, items=None):
     legacy = {b for b in ps if (st["posts"].get(str(b)) or {}).get("legacy_embeds")}
     ctx = Ctx(posts={b: {"title": p["title"], "bid": bids[b]} for b, p in ps.items()},
               status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep, quotes=quotes,
-              legacy_embeds=legacy)
+              legacy_embeds=legacy, blocks=blocks)
     return tr, ctx
 
 
@@ -1675,8 +1751,9 @@ def pull_update(st, b, rec, item, cur_hash=None, items=None, ps=None):
             return
         if rec.get("studio_notice") != sh_:
             say(st, "Block %d (%s) was edited in Studio, but it's built from a Logseq tree (links/embeds/lists) and the "
-                    "edit is more than word changes inside its paragraphs, so I don't rewrite Logseq from Studio. Copy "
-                    "the edit into Logseq; the next sync pushes it back." % (b, rec["id"]))
+                    "edit is more than word changes inside its paragraphs (or touches text inlined from an embedded "
+                    "block), so I don't rewrite Logseq from Studio. Copy the edit into Logseq (for inlined text: into "
+                    "the embedded block itself); the next sync pushes it back." % (b, rec["id"]))
             rec["studio_notice"] = sh_
         return
     srcs = sources(item)

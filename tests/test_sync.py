@@ -138,6 +138,109 @@ class Render(unittest.TestCase):
         self.assertEqual(bp.label("a | b ]] c"), "a - b )) c")
 
 
+class InlineEmbeds(unittest.TestCase):
+    """A native embed of a NON-post block inlines its subtree as if written there."""
+
+    def blocks(self):
+        sec = tnode(40, "Method:", [tnode(41, "step one"), tnode(42, "step two", [tnode(43, "detail")]),
+                                    tnode(44, "agent note", skip=True)])
+        return {40: sec, 41: sec["children"][0], 42: sec["children"][1], 43: sec["children"][1]["children"][0],
+                50: tnode(50, "Summary:", [tnode(51, "good")]), 60: tnode(60, "", link=40),
+                70: tnode(70, "loop", [tnode(71, "", link=70)]), 80: tnode(80, "AI only", skip=True)}
+
+    def c(self, **kw):
+        return ctx(blocks=self.blocks(), **kw)
+
+    def test_inline_equals_written_children(self):
+        r = bp.render(1, "Stew", [node(link=50), node(link=40)], self.c())
+        lit = bp.render(1, "Stew", [node("Summary:", [node("good")]),
+                                    node("Method:", [node("step one"), node("step two", [node("detail")])])], ctx())
+        self.assertEqual(r.body, lit.body)
+        self.assertEqual(r.body, "Stew\n\nSummary:\n\n- good\n\nMethod:\n\n- step one\n- step two\n  - detail\n")
+        self.assertEqual(r.canon, lit.canon)
+        self.assertEqual((r.gate, r.problems, r.inlined, r.nested), ([], [], [50, 40], True))
+
+    def test_embed_heading_styles_inlined_block(self):
+        r = bp.render(1, "Stew", [dict(node(link=50), heading=2)], self.c())
+        self.assertEqual(r.body, "Stew\n\n## Summary:\n\n- good\n")
+        self.assertEqual(self.blocks()[50]["title"], "Summary:")
+
+    def test_inline_in_list_and_own_children_follow(self):
+        r = bp.render(1, "T", [node("## Recipe", [node("before"), node(link=50, children=[node("mine")]), node("after")])],
+                      self.c())
+        self.assertEqual(r.body, "T\n\n## Recipe\n\n- before\n- Summary:\n  - good\n  - mine\n- after\n")
+
+    def test_nested_embeds_inside_inlined_subtree(self):
+        b = self.blocks()
+        b[50]["children"].append(tnode(52, "", link=10))     # post embed -> transclusion
+        b[50]["children"].append(tnode(53, "", link=60))     # embed of an embed of 40 -> inline
+        r = bp.render(1, "T", [node(link=50)], ctx(blocks=b))
+        self.assertEqual(r.body, "T\n\nSummary:\n\n- good\n\n![[%s | Post ten]]\n\n- Method:\n  - step one\n"
+                                 "  - step two\n    - detail\n" % ("a" * 26))
+        self.assertEqual(r.live, [10])
+
+    def test_ai_and_property_blocks_skipped(self):
+        r = bp.render(1, "T", [node(link=80, children=[node("kept")]), node(link=40)], self.c())
+        self.assertNotIn("agent note", r.body)
+        self.assertNotIn("AI only", r.body)
+        self.assertIn("kept", r.body)
+
+    def test_cycle_and_depth_refuse(self):
+        r = bp.render(1, "T", [node(link=70)], self.c())
+        self.assertTrue(any("cycle" in p for p in r.problems))
+        b = {i: tnode(i, "", link=i + 1) for i in range(100, 100 + bp.EMBED_DEPTH + 2)}
+        b[100 + bp.EMBED_DEPTH + 2] = tnode(100 + bp.EMBED_DEPTH + 2, "bottom")
+        r = bp.render(1, "T", [node(link=100)], ctx(blocks=b))
+        self.assertTrue(any("deeper" in p for p in r.problems))
+
+    def test_source_edit_changes_canon(self):
+        b = self.blocks()
+        h1 = bp.shash(bp.render(1, "T", [node(link=40)], ctx(blocks=b)).canon)
+        b[41]["title"] = "step uno"
+        h2 = bp.shash(bp.render(1, "T", [node(link=40)], ctx(blocks=b)).canon)
+        self.assertNotEqual(h1, h2)
+
+    def test_refs_in_inlined_text_still_gated(self):
+        b = self.blocks()
+        b[50]["children"][0]["title"] = "good, see [[%s]]" % U3
+        r = bp.render(1, "T", [node(link=50)], ctx(blocks=b))
+        self.assertEqual(r.gate, [(30, "Private page")])
+
+    def test_page_embed_still_gated(self):
+        r = bp.render(1, "T", [node(link=30)], self.c())
+        self.assertEqual(r.gate, [(30, "Private page")])
+
+    def test_word_edits_outside_inline_only(self):
+        kids = [tnode(2, "my intro"), tnode(3, "", link=40)]
+        base = bp.render(1, "T", kids, self.c()).body
+        self.assertEqual(bp.word_edits(1, "T", kids, self.c(), base.replace("my intro", "our intro")), [(2, "our intro")])
+        self.assertIsNone(bp.word_edits(1, "T", kids, self.c(), base.replace("step one", "step 1")))
+
+    def test_trees_fetches_embedded_pages(self):
+        rows_p1 = [[{"db/id": 5, "block/title": "post", "block/order": "a", "block/parent": {"db/id": 900}}],
+                   [{"db/id": 6, "block/title": "", "block/order": "a", "block/parent": {"db/id": 5},
+                     "block/link": {"db/id": 40, "block/title": "Method:"}}]]
+        rows_p2 = [[{"db/id": 40, "block/title": "Method:", "block/order": "b", "block/parent": {"db/id": 901}}],
+                   [{"db/id": 41, "block/title": "step", "block/order": "a", "block/parent": {"db/id": 40}}]]
+        calls = []
+
+        def fq(s, i=None):
+            calls.append(i)
+            if ":block/page ?pg]]" in s and "?b ?pg" in s:
+                return [[40, 901]]
+            return rows_p1 if "900" in (i or "") else rows_p2
+        old = bp.q
+        bp.q = fq
+        try:
+            tr, ents, titles, blocks = bp.trees({5: {"page": 900}})
+        finally:
+            bp.q = old
+        self.assertEqual([c["id"] for c in blocks[40]["children"]], [41])
+        self.assertEqual(tr[5][0]["link"], 40)
+        r = bp.render(5, "post", tr[5], ctx(blocks=blocks))
+        self.assertEqual(r.body, "post\n\nMethod:\n\n- step\n")
+
+
 class Backlinks(unittest.TestCase):
     def test_section_roundtrip_and_hash(self):
         body = "T\n\npara\n"
