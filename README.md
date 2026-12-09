@@ -66,6 +66,27 @@ Studio owns ids, versions, feeds and mentions.
   inlined text can't be mapped back: you get one notice. Example: a recipe post is one `#BlygPost` on the recipe's
   page whose children embed the page's sections (Summary, Ingredients, Method, ...), so the post is the page text,
   word for word, and follows every edit.
+- **Page posts.** A *page* tagged `#BlygPost` is a post: the title line is the page title, the body is the page's
+  top-level blocks with their subtrees, in page order, rendered like a block post's children. Its post state
+  (`blyg-id`, `publish`, `publish-mode`, ...) is stored as page properties, and the agent's notes go at the end of
+  the page as `#AI-GENERATED` blocks. A ref to the page links the post. Page posts always count as structured for the
+  pull: word edits come back, anything else gets one notice. After the first publish an unset `publish-mode` on a
+  page post means **staged**: Logseq edits become Studio pending changes with a review diff, and nothing goes live
+  without `/publish` or the `publish-changes` tick. Block posts keep `manual` as the default. Example: a recipe page
+  (tagged `#Recipe` and `#BlygPost`) is published as written.
+- **Visible exclusions (`#NoBlyg`).** A block tagged `#NoBlyg` is left out with its whole subtree, in any post and
+  inside embedded subtrees. On page posts whose page is tagged with a class in `auto_noblyg.tags` (or one extending
+  it; default `Playbook`, so `#Recipe` too), the sync tags the `Execution log` heading `#NoBlyg` itself, so you can
+  see the exclusion in Logseq (it re-sends the text if tagging dropped a ref). Agent notes are `#AI-GENERATED` and
+  left out. As a **backstop**, a block whose text starts with `Draft (Hermes`, `Ingested (Hermes`, `Reviewed (Hermes`,
+  `Result (Hermes`, `Built (Hermes` or `Question (Hermes` (also after a status word) is left out even without that
+  tag. You get one warning naming the block, and the tag is added when that can't drop the block's refs.
+- **Exclusion report.** The draft preview, the staged review message and the post's `Draft (Hermes ...)` note list
+  the rendered block count and every excluded block (id, first 50 characters, reason: AI note / #NoBlyg /
+  backstop). The note is edited in place when the exclusions change.
+- **Labeled refs.** `[label]([[uuid]])`, `[label](((uuid)))` and `[label]([[Page title]])` render with your label
+  (`[[<id> | label]]`; plain label while the target is pending). Unlabeled refs use the target's title as before.
+  A ref to a page that holds exactly one `#BlygPost` block titled like the page (a stub post) links that post.
 - **Link review gate (privacy guard).** A `[[ref]]` (or a page embed) of anything that is *not* a `#BlygPost` holds the post. You get
   one question (in the graph and in Telegram) per post + target, with three answers that stick:
   `placeholder` (a small placeholder post is created, linked, and published with the referrer), `text` (the
@@ -93,7 +114,8 @@ Studio owns ids, versions, feeds and mentions.
 ## What we're building next (the point of the project)
 
 Done (2026-12): links between shared notes become blyg links (refs) or transclusions (embeds), embeds of other
-blocks publish their subtree inline, links to private notes go through a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
+blocks publish their subtree inline, pages can be posts, #NoBlyg/backstop exclusions with a visible report, links
+to private notes go through a review gate, generated backlinks, and living posts with change notes (manual/staged/living modes).
 Still open:
 
 1. **Partial quotes and quote refresh.** Embeds quote the whole post. Quoting a passage (`![[id]]` + a `>` block)
@@ -116,7 +138,7 @@ The design notes and prior-art survey are in [`docs/research/`](docs/research/).
 - `blyg-publish.py`: the sync. `sync` (the default, run by cron), `pull`, `publish <blyg-id|block-id> [--note ..]`,
   `link <post> <target> placeholder|text|remove`, `capture <text>`, `--dry-run`. Env `BLYG_QUIET=1` (print only),
   `BLYG_ONLY=<block,...>` (limit a run to some posts, for testing).
-- `tests/test_sync.py`: offline unit tests (render, transclusions, inline embeds, backlinks, modes, link gate, series) against a
+- `tests/test_sync.py`: offline unit tests (render, transclusions, inline embeds, page posts, exclusions, labeled refs, backlinks, modes, link gate, series) against a
   fake Studio.
 - `blyg_api.py`: a tiny Studio REST client (`python3 blyg_api.py GET /items`).
 - `config.example.json`: copy it to `config.json` and fill it in.

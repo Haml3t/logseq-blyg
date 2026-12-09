@@ -37,6 +37,25 @@ Logseq side: a block tagged #BlygPost becomes a Studio DRAFT. Rendering (v2, 202
   mode); a link that turns live (target published) likewise with 'Linked: <title>'. A backlink republish starts
   from the LIVE text, so unpublished Logseq/staged edits never leak with it.
 
+- PAGE POSTS: a PAGE tagged #BlygPost is a post too: title line = page title, body = the page's top-level blocks
+  and their subtrees in page order, rendered like a block post's children. On pages tagged with a config
+  `page_skip.tags` class (or one extending it; default Playbook) the heading blocks named in `page_skip.headings`
+  (default 'Execution log') are skipped with their subtree. Post state (blyg-id, publish, publish-mode, ...) lives
+  as page properties; the agent's notes go as #AI-GENERATED top-level blocks at the end of the page. A ref to the
+  page links the post. Page posts are always structured for the pull (word edits, otherwise one notice). After the
+  first publish an unset publish-mode on a PAGE post means `staged` (block posts keep `manual`).
+- EXCLUSIONS: a block tagged #NoBlyg (config tags.no_blyg) is left out with its subtree, in any post and inside
+  embedded subtrees. On page posts tagged with a config `auto_noblyg.tags` class (or one extending it; default
+  Playbook, so #Recipe too) the sync tags the 'Execution log' heading #NoBlyg itself (visible in Logseq). Agent notes
+  are #AI-GENERATED; as a BACKSTOP a block whose text starts with 'Draft (Hermes', 'Ingested (Hermes', 'Reviewed
+  (Hermes', 'Result (Hermes', 'Built (Hermes' or 'Question (Hermes' (optionally after a status word) is left out
+  even without the tag, with one warning (and the tag is added when that can't drop the block's refs).
+  The draft preview, the staged review message and the post's 'Draft (Hermes ...)' note list every excluded block
+  (id, first 50 chars, reason) and the rendered block count; the note is edited in place when that changes.
+- LABELED REFS: `[label]([[uuid]])`, `[label](((uuid)))`, `[label]([[Page title]])` render with the author's label
+  (`[[<id> | label]]`, plain label while pending / gated). A ref to a page that holds exactly one #BlygPost block
+  titled like the page (a stub post) counts as a ref to that post.
+
 After publish, per-post `publish-mode` (choice manual (default) | staged | living) + checkbox `hold`:
 - manual: Logseq edits to a published post -> one notice, nothing revised (a revision needs a change note).
 - staged (or living + hold): Logseq edits PATCH the public item (Studio 'dirty' = staged, not live) and a review
@@ -109,6 +128,12 @@ AGENT = CFG.get("agent_name", "the agent")              # who runs /publish repl
 UA = CFG.get("user_agent", "logseq-blyg/0.1 (+https://github.com/Haml3t/logseq-blyg)")
 FRAGMENT_CAP = 1000
 EMBED_DEPTH = int(CFG.get("embed_depth", 8))           # max nested inline embeds of non-post blocks
+AUTO_NOBLYG = CFG.get("auto_noblyg", {"tags": ["Playbook"], "headings": ["Execution log"]})
+NOBLYG_CFG = CFG["tags"].get("no_blyg")                 # db id or ident (e.g. "user.class/NoBlyg-xxxx") of #NoBlyg
+NOBLYG = [None]                                        # resolved db id (posts() fills it each run)
+BACKSTOP = re.compile(r"^(?:(?:TODO|DOING|DONE|NOW|LATER|WAITING|NEXT|CANCEL(?:L)?ED|IN-PROGRESS|Todo|Doing|Done|Next)"
+                      r"\s+)?(?:Draft|Ingested|Reviewed|Result|Built|Question) \(Hermes")
+PAGE_POSTS = set()                                     # post ids that are pages (filled by posts())
 SETTLE = int(CFG.get("living_settle_s", 600))          # living: publish after the text is stable this long
 REVIEW_EVERY = int(CFG.get("review_every_s", 1800))    # staged: at most one new review message per post per 30 min
 PLACEHOLDER_TEXT = "Placeholder: more about this soon."
@@ -275,6 +300,10 @@ def join_section(body, section):
 # ---------------------------------------------------------------------------------------------------------------
 # RENDER (pure; unit-tested in tests/test_sync.py)
 REF = re.compile(r"(#?)\[\[([^\[\]]+?)\]\]|\(\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)\)")
+_UU = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+# Logseq labeled link: [label]([[uuid or Page title]]) / [label](((uuid))); groups 1-3, then REF's groups 4-6
+LREF = re.compile(r"(?<!!)\[([^\[\]\n]+)\]\((?:\[\[([^\[\]]+?)\]\]|\(\((" + _UU + r")\)\))\)|" +
+                  REF.pattern.replace("(#?)", "(#?)", 1))
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 LINK = re.compile(r"\[\[\s*([0-9a-z]{20,32})\s*\|\s*([^\]]*?)\s*\]\]")
 ZW = "\u200b"
@@ -328,7 +357,7 @@ class Ctx:
     inline (node = {id, title, heading, link, skip, children})."""
 
     def __init__(self, posts=None, status=None, ents=None, titles=None, decisions=None, tag_ids=(), keep_md=(),
-                 quotes=None, legacy_embeds=(), blocks=None):
+                 quotes=None, legacy_embeds=(), blocks=None, page_posts=None):
         self.posts, self.status = posts or {}, status or {}
         self.ents, self.titles = ents or {}, titles or {}
         self.decisions, self.tag_ids = decisions or {}, set(tag_ids)
@@ -336,6 +365,7 @@ class Ctx:
         self.quotes = quotes or {}      # {post: {shash(src): shash(text shown at pull)}} (state posts[].quotes)
         self.legacy_embeds = set(legacy_embeds)   # posts (state `legacy_embeds`) whose embeds still render as links
         self.blocks = blocks or {}      # non-post blocks by db id (with children): native embeds of these inline
+        self.page_posts = page_posts or {}   # {page id: [post blocks on it]}: a ref to a stub post's page = that post
 
 
 class Render:
@@ -345,20 +375,24 @@ class Render:
         self.nested, self.nkids = False, 0
         self.quote_edits = []           # blocks holding a Studio quote whose Logseq text was edited since the pull
         self.inlined = []               # non-post blocks whose subtree was inlined by a native embed
+        self.excluded = []              # [(block id, first 50 chars, reason)] left out (AI note / #NoBlyg / backstop)
+        self.nblocks = 0                # blocks rendered (root + every non-excluded block, inlined ones included)
 
 
-def _post_link(r, target, ctx, canon_parts, body_parts):
+def _post_link(r, target, ctx, canon_parts, body_parts, lab=None):
+    """lab = the author's own link label ([label]([[ref]])); default label = the target post's title."""
     p = ctx.posts[target]
     bid = p.get("bid")
-    canon_parts.append("[[post:%d]]" % target)
+    canon_parts.append("[%s]([[post:%d]])" % (lab, target) if lab else "[[post:%d]]" % target)
     if target not in r.links:
         r.links.append(target)
+    shown = label(lab) if lab else label(p["title"])
     if bid and ctx.status.get(bid) == "public":
-        body_parts.append("[[%s | %s]]" % (bid, label(p["title"])))
+        body_parts.append("[[%s | %s]]" % (bid, shown))
         if target not in r.live:
             r.live.append(target)
     else:
-        body_parts.append(label(p["title"]))
+        body_parts.append(shown)
         if target not in r.pending:
             r.pending.append(target)
 
@@ -382,36 +416,49 @@ def _post_quote(r, target, ctx, canon_parts, body_parts):
     return False
 
 
-def _target(r, post, target, title, ctx, canon_parts, body_parts):
-    """A link to `target` (db id) from `post`: blyg post link, or the review gate for anything else."""
+def page_post(target, title, ctx):
+    """A page that holds exactly one #BlygPost block whose title equals the page title (a stub post) -> that post."""
+    c = ctx.page_posts.get(target) or []
+    t = (title or "").strip().casefold()
+    hit = [b for b in c if (ctx.posts[b]["title"] or "").strip().casefold() == t]
+    return hit[0] if len(c) == 1 and hit else None
+
+
+def _target(r, post, target, title, ctx, canon_parts, body_parts, lab=None):
+    """A link to `target` (db id) from `post`: blyg post link (also via a stub post's page), or the review gate."""
     if target in ctx.posts:
-        return _post_link(r, target, ctx, canon_parts, body_parts)
-    canon_parts.append("[[ref:%d]]" % target)
+        return _post_link(r, target, ctx, canon_parts, body_parts, lab)
+    pp = page_post(target, title, ctx)
+    if pp and pp != post:
+        return _post_link(r, pp, ctx, canon_parts, body_parts, lab)
+    canon_parts.append("[%s]([[ref:%d]])" % (lab, target) if lab else "[[ref:%d]]" % target)
+    shown = label(lab) if lab else label(title)
     d = ctx.decisions.get((post, target)) or {}
     dec = d.get("decision")
     if dec == "text":
-        body_parts.append(label(title))
+        body_parts.append(shown)
     elif dec == "remove":
         body_parts.append("")
     elif dec == "placeholder" and d.get("placeholder") in ctx.posts:
-        _post_link(r, d["placeholder"], ctx, [], body_parts)
+        _post_link(r, d["placeholder"], ctx, [], body_parts, lab)
     elif dec == "placeholder":
-        body_parts.append(label(title))      # placeholder block not created yet: plain title meanwhile
+        body_parts.append(shown)             # placeholder block not created yet: plain title meanwhile
     else:
         if all(g[0] != target for g in r.gate):
             r.gate.append((target, title))
-        body_parts.append(label(title))
+        body_parts.append(shown)
 
 
 def conv(r, post, text, ctx):
     """Inline text -> (canon, body). [[uuid]] / ((uuid)) / #[[uuid]] refs resolve via ctx.ents."""
     canon, body, pos, removed = [], [], 0, False
     links = post not in ctx.keep_md
-    for m in REF.finditer(text):
+    for m in LREF.finditer(text):
         canon.append(text[pos:m.start()])
         body.append(studio_text(text[pos:m.start()], links))
         pos = m.end()
-        key = m.group(3) or (m.group(2) or "").strip()
+        lab = m.group(1)                             # labeled link: [label]([[x]]) / [label](((uuid)))
+        key = (m.group(3) or (m.group(2) or "").strip()) if lab else (m.group(6) or (m.group(5) or "").strip())
         ent = ctx.ents.get(key) if UUID.match(key) else ctx.ents.get(key.lower())
         if not ent:
             r.problems.append("unresolved link %s" % m.group(0))
@@ -419,11 +466,11 @@ def conv(r, post, text, ctx):
             body.append(m.group(0))
             continue
         tid, title = ent
-        if m.group(1) and tid in ctx.tag_ids:       # inline #BlygPost tag: not content
+        if not lab and m.group(4) and tid in ctx.tag_ids:       # inline #BlygPost tag: not content
             removed = True
             continue
         n = len(body)
-        _target(r, post, tid, title, ctx, canon, body)
+        _target(r, post, tid, title, ctx, canon, body, lab)
         removed = removed or body[n:] == [""]
     canon.append(text[pos:])
     body.append(studio_text(text[pos:], links))
@@ -441,6 +488,13 @@ def _quote(r, post, n, title, c, ctx):
     if ctx.quotes.get(post, {}).get(shash(src)) != shash((title or "").strip()):
         r.quote_edits.append(n.get("id", "root"))
     return c, src.strip()
+
+
+def _excl(r, n):
+    """Record an excluded block (agent note, #NoBlyg, backstop); property-value blocks aren't content: not listed."""
+    if n.get("excl") and all(e[0] != n.get("id") for e in r.excluded):
+        t = re.sub(r"\s+", " ", n.get("title") or "").strip()
+        r.excluded.append((n.get("id"), t[:50] + ("..." if len(t) > 50 else ""), n["excl"]))
 
 
 def _expand(r, post, nodes, ctx, path, depth):
@@ -467,6 +521,7 @@ def _expand(r, post, nodes, ctx, path, depth):
             r.inlined.append(lk)
         own = _expand(r, post, n.get("children", []), ctx, path, depth)
         if t.get("skip"):                 # an agent note / property block: nothing to inline; the embed's children stay
+            _excl(r, t)
             out.extend(own)
             continue
         # the embed block's own `heading` property styles the inlined block (the source block stays untouched)
@@ -509,7 +564,9 @@ def _heading(n, text):
 def _list(r, post, kids, ctx, depth, cout, bout):
     for k in kids:
         if k.get("skip"):
+            _excl(r, k)
             continue
+        r.nblocks += 1
         c, b = _node_text(r, post, k, ctx)
         ind = "  " * depth
         if c:
@@ -550,10 +607,13 @@ def render(post, title, children, ctx, root_src=None):
     if root_src:
         c0, b0 = _quote(r, post, {"src": root_src, "id": post}, title, c0, ctx)
     cparas, bparas = [c0], [b0]
+    r.nblocks = 1
     for ch in children:
         if ch.get("skip"):
+            _excl(r, ch)
             continue
         r.nkids += 1
+        r.nblocks += 1
         if ch.get("link") or any(not k.get("skip") for k in ch.get("children", [])):
             r.nested = True
         c, b = _node_text(r, post, ch, ctx)
@@ -680,9 +740,31 @@ def posts():
     series = dict(q('[:find ?b ?s :in $ ?tag :where [?b :block/tags ?tag] [?b :%s ?s]]' % SERIES, "[%d]" % TAG) or []) if SERIES else {}
     pages = dict(q('[:find ?b ?pg :in $ ?tag :where [?b :block/tags ?tag] [?b :block/page ?pg]]', "[%d]" % TAG) or [])
     srcs = choice(BSRC)
+    if isinstance(NOBLYG_CFG, int):
+        NOBLYG[0] = NOBLYG_CFG
+    elif NOBLYG_CFG:
+        NOBLYG[0] = q('[:find ?c . :where [?c :db/ident :%s]]' % NOBLYG_CFG)
+    pagep = set(q('[:find [?b ...] :in $ ?tag :where [?b :block/tags ?tag] [?b :block/name _]]', "[%d]" % TAG) or [])
+    PAGE_POSTS.clear()
+    PAGE_POSTS.update(pagep)
+    skipp = set()
+    if pagep and AUTO_NOBLYG.get("tags"):
+        ext = q('[:find ?c ?e :where [?c :logseq.property.class/extends ?e]]') or []
+        names = dict(q('[:find ?c ?t :where [?c :block/tags :logseq.class/Tag] [?c :block/title ?t]]') or [])
+        want = {c for c, t in names.items() if t in AUTO_NOBLYG["tags"]}
+        grew = True
+        while grew:                      # classes extending a skip class, transitively
+            new = {c for c, e in ext if e in want and c not in want}
+            want |= new
+            grew = bool(new)
+        for b, t in q('[:find ?b ?t :in $ ?tag :where [?b :block/tags ?tag] [?b :block/name _] [?b :block/tags ?t]]',
+                      "[%d]" % TAG) or []:
+            if t in want:
+                skipp.add(b)
     return {r[0]: {"title": r[1], "publish": r[0] in pub, "hold": r[0] in hold, "publish_changes": r[0] in pch,
-                   "mode": (mode.get(r[0]) or "manual").lower(), "kind": kind.get(r[0]), "series": series.get(r[0]),
-                   "bid": bids.get(r[0]), "page": pages.get(r[0], r[0]), "src": srcs.get(r[0])} for r in rows}
+                   "mode": (mode.get(r[0]) or ("staged" if r[0] in pagep else "manual")).lower(), "kind": kind.get(r[0]), "series": series.get(r[0]),
+                   "bid": bids.get(r[0]), "page": pages.get(r[0], r[0]), "src": srcs.get(r[0]),
+                   "is_page": r[0] in pagep, "skip_heads": r[0] in skipp} for r in rows}
 
 
 def trees(ps):
@@ -704,7 +786,12 @@ def trees(ps):
             node = {"id": n["db/id"], "title": n.get("block/title") or "", "order": n.get("block/order") or "",
                     "heading": h if isinstance(h, int) else None, "link": (n.get("block/link") or {}).get("db/id"),
                     "skip": AI in tags or bool(n.get("logseq.property/created-from-property")), "children": [],
+                    "excl": ("AI note" if AI in tags else "#NoBlyg" if NOBLYG[0] and NOBLYG[0] in tags else
+                             "backstop" if BACKSTOP.match(n.get("block/title") or "") and
+                             not n.get("logseq.property/created-from-property") else None),
                     "src": (n.get(BSRC) or {}).get("block/title") if BSRC and isinstance(n.get(BSRC), dict) else None}
+            if node["excl"]:
+                node["skip"] = True
             if node["id"] in nodes:
                 continue
             nodes[node["id"]] = node
@@ -732,7 +819,73 @@ def trees(ps):
         lst.sort(key=lambda x: x["order"])
         for x in lst:
             x["children"] = kids.get(x["id"], [])
+    for b, p in ps.items():              # until auto_noblyg() has tagged it: never send it meanwhile
+        if p.get("skip_heads"):
+            for x in kids.get(b, []):
+                if auto_head(x["title"]) and not x["skip"]:
+                    x["skip"], x["excl"] = True, "#NoBlyg (being added)"
     return {b: kids.get(b, []) for b in ps}, ents, titles, {i: n for i, n in nodes.items() if i not in ps}
+
+
+def auto_head(title):
+    return any(re.sub(r"^#+\s*", "", title or "").strip().lower().startswith(h.lower())
+               for h in AUTO_NOBLYG.get("headings", []))
+
+
+def auto_noblyg(ps):
+    """Page posts on Playbook-like pages: tag their 'Execution log' heading #NoBlyg (visible exclusion)."""
+    if DRY or not NOBLYG[0]:
+        return
+    for b, p in ps.items():
+        if not p.get("skip_heads") or (ONLY and b not in ONLY):
+            continue
+        rows = q('[:find ?c ?t :in $ ?p :where [?c :block/parent ?p] [?c :block/title ?t]]', "[%d]" % b) or []
+        for c, t in rows:
+            if not auto_head(t):
+                continue
+            have = set(q('[:find [?x ...] :in $ ?c :where [?c :block/tags ?x]]', "[%d]" % c) or [])
+            if NOBLYG[0] in have:
+                continue
+            refs = set(q('[:find [?r ...] :in $ ?c :where [?c :block/refs ?r]]', "[%d]" % c) or [])
+            try:
+                L("upsert", "block", "--id", str(c), "--update-tags", json.dumps([NOBLYG[0]]))
+                after = set(q('[:find [?r ...] :in $ ?c :where [?c :block/refs ?r]]', "[%d]" % c) or [])
+                if not refs <= after:     # the CLI can drop refs when tagging: put the text back
+                    L("upsert", "block", "--id", str(c), "--content", t)
+                print("tagged block %d #NoBlyg (page post %d)" % (c, b))
+            except RuntimeError as e:
+                print("auto #NoBlyg on %d: %s" % (c, e), file=sys.stderr)
+
+
+def backstop(st, b, r):
+    """Agent-looking blocks without #AI-GENERATED: one warning per block; add the tag when that's safe."""
+    warned = st.setdefault("backstop_warned", {})
+    for nid, t, why in r.excluded:
+        if why != "backstop" or str(nid) in warned:
+            continue
+        fixed = False
+        if not DRY:
+            full = q('[:find ?t . :in $ ?c :where [?c :block/title ?t]]', "[%d]" % nid) or ""
+            if not REF.search(full):      # tagging can drop refs: only auto-fix ref-free text
+                try:
+                    L("upsert", "block", "--id", str(nid), "--update-tags", json.dumps([AI]))
+                    fixed = True
+                except RuntimeError:
+                    pass
+        say(st, "Block %d ('%s') looks like an agent note but has no AI-GENERATED tag, so I left it out of post %d. %s"
+            % (nid, t, b, "I added the tag." if fixed else "Please add the AI-GENERATED tag."))
+        if not DRY:
+            warned[str(nid)] = int(time.time())
+
+
+def excl_report(r, own=None):
+    """One-line exclusion report: rendered block count + every excluded block (id, first 50 chars, reason).
+    own = the sync's own Draft note (it carries this report, so listing it would change it on every edit)."""
+    ex = [e for e in r.excluded if e[0] != own]
+    if not ex:
+        return "%d blocks rendered, none excluded." % r.nblocks
+    return "%d blocks rendered; excluded: %s." % (r.nblocks, "; ".join(
+        "block %s '%s' (%s)" % (i, escape_ls(t).replace("'", "\u2019"), why) for i, t, why in ex))
 
 
 def title_of(b):
@@ -756,12 +909,14 @@ def note_block(b, text):
     seen with tags + props in one CLI call) would otherwise be pushed as part of the post's text."""
     if DRY:
         return
-    new_child(parent_id=b, text=text, tags=[AI], props_edn="{:%s true}" % ACK)
+    if b in PAGE_POSTS:                  # page post: a top-level agent block at the end of the page
+        return new_child(parent_page=title_of(b), text=text, tags=[AI], props_edn="{:%s true}" % ACK)
+    return new_child(parent_id=b, text=text, tags=[AI], props_edn="{:%s true}" % ACK)
 
 
 def set_props(b, edn):
     if not DRY:
-        L("upsert", "block", "--id", str(b), "--update-properties", edn)
+        L("upsert", "page" if b in PAGE_POSTS else "block", "--id", str(b), "--update-properties", edn)
 
 
 def journal_title(d):
@@ -966,12 +1121,12 @@ def decide(st, k, choice, reply=None):
 
 # ---------------------------------------------------------------------------------------------------------------
 # SYNC (Logseq -> Studio)
-def preview(st, b, item, md):
+def preview(st, b, item, md, r=None):
     first = md.strip().split("\n")[0][:60]
-    say(st, "Draft %s, %d chars. Feed title: '%s'\nblyg-id %s (Logseq block %d)\nReply /publish to post it, or tick "
+    say(st, "Draft %s, %d chars. Feed title: '%s'\nblyg-id %s (Logseq block %d)\n%sReply /publish to post it, or tick "
             "'publish' on the block. Edits to the Logseq block update the draft until it's published.\n"
             "(for %s: on /publish run blyg-publish.py publish %s)"
-        % (item.get("kind", "?"), len(md), first, item["id"], b, AGENT, item["id"]))
+        % (item.get("kind", "?"), len(md), first, item["id"], b, excl_report(r) + "\n" if r else "", AGENT, item["id"]))
 
 
 def context(st, ps, status, items=None):
@@ -982,9 +1137,13 @@ def context(st, ps, status, items=None):
     keep = {b for b, i in bids.items() if i and i in (items or {}) and literal_md_links(items[i].get("contentMd"))}
     quotes = {b: (st["posts"].get(str(b)) or {}).get("quotes") or {} for b in ps}
     legacy = {b for b in ps if (st["posts"].get(str(b)) or {}).get("legacy_embeds")}
+    pp = {}
+    for b, p in ps.items():
+        if p.get("page") and p["page"] != b:
+            pp.setdefault(p["page"], []).append(b)
     ctx = Ctx(posts={b: {"title": p["title"], "bid": bids[b]} for b, p in ps.items()},
               status=status, ents=ents, titles=titles, decisions=decisions, tag_ids={TAG}, keep_md=keep, quotes=quotes,
-              legacy_embeds=legacy, blocks=blocks)
+              legacy_embeds=legacy, blocks=blocks, page_posts=pp)
     return tr, ctx
 
 
@@ -1117,15 +1276,16 @@ def series_add(st, b, p, item, ps):
     print("series: block %d added to hub %d (%s)" % (b, hub, head or "hub block"))
 
 
-def review(st, b, p, rec, item):
+def review(st, b, p, rec, item, r=None):
     """Staged changes waiting: one review message per post per REVIEW_EVERY, edited in place in between."""
     live, work = live_md(item), item.get("contentMd", "")
     note = auto_note(live, work)
     diff = word_diff(strip_backlinks(live), strip_backlinks(work))
     text = ("Staged changes on '%s' (%s), not live yet.\nDiff vs live: %s\nProposed change note: %s\n"
             "Reply /publish to release them with that note, or /publish <your note>; or tick 'publish-changes' on "
-            "block %d.\n(for %s: blyg-publish.py publish %s [--note '...'])"
-            % (label(p["title"]), rec.get("published"), diff, note, b, AGENT, rec["id"]))
+            "block %d.\n(for %s: blyg-publish.py publish %s [--note '...'])%s"
+            % (label(p["title"]), rec.get("published"), diff, note, b, AGENT, rec["id"],
+               "\n" + excl_report(r, rec.get("note")) if r is not None else ""))
     rv = rec.get("review") or {}
     if rv.get("text") == text:
         return
@@ -1163,7 +1323,8 @@ def process(st, b, p, r, sect, items, ps):
     section = sect.get(b, "")
     md = join_section(r.body, section)
     # recomputed every run (a once-structured post whose tree is flat again may take Studio rewrites again)
-    rec["structured"] = bool(r.links or r.nested or any(v.get("post") == b for v in st.get("gate", {}).values()))
+    rec["structured"] = bool(r.links or r.nested or p.get("is_page") or
+                             any(v.get("post") == b for v in st.get("gate", {}).values()))
     if rec.get("id") and rec.get("hv") != 2:
         # v1 -> v2 migration: if only the renderer changed (old flat render == recorded hash), adopt silently
         if rec.get("hash") != h and rec.get("hash") == shash(content_v1(b, p["title"])):
@@ -1175,6 +1336,8 @@ def process(st, b, p, r, sect, items, ps):
         if p.get("bid"):   # block already carries a blyg-id (state lost/overwritten): never mint a second draft
             print("block %d has blyg-id %s but no state record; not creating a draft" % (b, p["bid"]), file=sys.stderr)
             return
+        if any(e[2] == "backstop" for e in r.excluded):
+            backstop(st, b, r)
         kind = "fragment" if len(md) <= FRAGMENT_CAP and r.nkids == 0 else "thread"
         if DRY:
             print("would create draft", kind, b, md[:60])
@@ -1187,13 +1350,22 @@ def process(st, b, p, r, sect, items, ps):
                    studio_hash=sshash(item.get("contentMd", md)))
         save(st)
         set_props(b, '{:%s "%s"}' % (BID, item["id"]))
-        note_block(b, "Draft (Hermes, %s): Studio draft %s, %s, %d chars. Tick 'publish' or reply /publish in "
-                      "the Blyg drafts topic to post it." % (stamp(), item["id"], kind, len(md)))
-        preview(st, b, item, md)
+        rec["note"] = note_block(b, draft_note(item["id"], kind, len(md), r))
+        rec["excl"] = shash(excl_report(r, rec.get("note")))
+        preview(st, b, item, md, r)
         return
     item = items.get(rec["id"])
     if not item or item.get("status") not in ("draft", "public"):
         return
+    if r.excluded and any(e[2] == "backstop" for e in r.excluded):
+        backstop(st, b, r)
+    if rec.get("note") and rec.get("excl") != shash(excl_report(r, rec["note"])) and not DRY:
+        try:                              # keep the Draft note's exclusion report current (edit, don't add)
+            L("upsert", "block", "--id", str(rec["note"]), "--content",
+              draft_note(rec["id"], item.get("kind", "?"), len(md), r, rec["note"]))
+            rec["excl"] = shash(excl_report(r, rec["note"]))
+        except RuntimeError as e:
+            print("draft note %s: %s" % (rec["note"], e), file=sys.stderr)
     converge(rec, item, r, h)
     studio_same = sshash(item.get("contentMd", "")) == rec.get("studio_hash")
     cur_body, cur_sect = split_backlinks(item.get("contentMd", ""))
@@ -1286,7 +1458,7 @@ def process(st, b, p, r, sect, items, ps):
             publish_staged(st, b, rec, item, NOTE_ARG)
             set_props(b, "{:%s false}" % PCH)
             return
-        review(st, b, p, rec, item)
+        review(st, b, p, rec, item, r)
         return
     # living
     s = rec.get("settle")
@@ -1306,6 +1478,11 @@ def process(st, b, p, r, sect, items, ps):
     tg_edit((rec.get("review") or {}).get("msg"), "Released by living mode (hold off) with note '%s'." % note)
     for k in ("settle", "staged_hash", "review"):
         rec.pop(k, None)
+
+
+def draft_note(iid, kind, n, r, own=None):
+    return ("Draft (Hermes, %s): Studio draft %s, %s, %d chars. %s Tick 'publish' or reply /publish in the Blyg "
+            "drafts topic to post it." % (stamp(), iid, kind, n, excl_report(r, own)))
 
 
 def same_text(studio_md, body):
@@ -1337,6 +1514,7 @@ def converge(rec, item, r, h):
 
 def sync(st, only=None, items=None):
     ps = posts()
+    auto_noblyg(ps)
     if items is None:
         items = {i["id"]: i for i in studio_items()}
     try:
@@ -1732,7 +1910,7 @@ def pull_update(st, b, rec, item, cur_hash=None, items=None, ps=None):
     if item.get("status") == "public" and not rec.get("published"):
         rec["published"] = url(item)
         if not DRY:
-            L("upsert", "block", "--id", str(b), "--update-properties", '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
+            set_props(b, '{:%s "%s" :%s true}' % (BURL, rec["published"], PUB))
             note_block(b, "Published (Hermes, %s, seen in Studio): %s (version %s)" % (stamp(), rec["published"], item.get("version")))
             say(st, "Published in Studio: %s (Logseq block %d updated)" % (rec["published"], b))
     if not rec.get("studio_hash"):
@@ -1746,7 +1924,7 @@ def pull_update(st, b, rec, item, cur_hash=None, items=None, ps=None):
                     "side wins." % (b, rec["id"]))
             rec["conflict"] = sh_
         return
-    if rec.get("structured"):
+    if rec.get("structured") or b in PAGE_POSTS:     # page posts are always built from a tree
         if pull_words(st, b, rec, item, items, ps):
             return
         if rec.get("studio_notice") != sh_:
@@ -1870,7 +2048,8 @@ def main():
                 print("published staged changes", rec.get("published"))
                 return
         if not DRY:
-            L("upsert", "block", "--id", str(b), "--update-properties", "{:%s true}" % PUB)
+            posts()                      # fills PAGE_POSTS so a page post gets `upsert page`
+            set_props(b, "{:%s true}" % PUB)
         sync(st, only=b)
         rec = st["posts"].get(str(b), {})
         print("published" if rec.get("published") else "NOT published", rec.get("published", ""))

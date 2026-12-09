@@ -241,6 +241,201 @@ class InlineEmbeds(unittest.TestCase):
         self.assertEqual(r.body, "post\n\nMethod:\n\n- step\n")
 
 
+class LabeledRefsAndStubPages(unittest.TestCase):
+    """[label]([[ref]]) keeps the author's label; a ref to a stub post's page links that post."""
+    UP = "00000000-0000-0000-0000-000000000009"     # page 90 'Stub topic' holding post 40 'Stub topic'
+
+    def c(self, **kw):
+        base = dict(posts={10: {"title": "Post ten", "bid": "a" * 26}, 20: {"title": "Post twenty", "bid": "b" * 26},
+                           40: {"title": "Stub topic", "bid": "d" * 26}},
+                    status={"a" * 26: "public", "b" * 26: "draft", "d" * 26: "public"},
+                    ents={U1: (10, "Post ten"), U2: (20, "Post twenty"), U3: (30, "Private page"),
+                          self.UP: (90, "Stub topic"), "stub topic": (90, "Stub topic")},
+                    titles={90: "Stub topic", 30: "Private page"}, tag_ids={999}, page_posts={90: [40]})
+        base.update(kw)
+        return bp.Ctx(**base)
+
+    def test_labeled_block_refs(self):
+        r = bp.render(1, "T", [node("see [this one]([[%s]]) and [that](((%s))) and [[%s]]" % (U1, U2, U1))], self.c())
+        self.assertEqual(r.body, "T\n\nsee [[%s | this one]] and that and [[%s | Post ten]]\n" % ("a" * 26, "a" * 26))
+        self.assertEqual((r.live, r.pending), ([10], [20]))
+
+    def test_label_change_changes_canon(self):
+        a = bp.render(1, "T", [node("[x]([[%s]])" % U1)], self.c()).canon
+        b = bp.render(1, "T", [node("[y]([[%s]])" % U1)], self.c()).canon
+        self.assertNotEqual(a, b)
+
+    def test_page_ref_to_stub_post(self):
+        r = bp.render(1, "T", [node("about [TCM]([[%s]]) and [[Stub topic]]" % self.UP)], self.c())
+        self.assertEqual(r.body, "T\n\nabout [[%s | TCM]] and [[%s | Stub topic]]\n" % ("d" * 26, "d" * 26))
+        self.assertEqual(r.gate, [])
+        draft = self.c(status={"d" * 26: "draft"})
+        self.assertEqual(bp.render(1, "T", [node("[TCM]([[%s]])" % self.UP)], draft).body, "T\n\nTCM\n")
+
+    def test_page_with_other_posts_still_gated(self):
+        c = self.c(page_posts={90: [40, 20]})
+        self.assertEqual(bp.render(1, "T", [node("[[Stub topic]]")], c).gate, [(90, "Stub topic")])
+        c = self.c(posts={40: {"title": "Different title", "bid": "d" * 26}})
+        self.assertEqual(bp.render(1, "T", [node("[[Stub topic]]")], c).gate, [(90, "Stub topic")])
+
+    def test_labeled_non_post_gate_uses_label(self):
+        r = bp.render(1, "T", [node("a [secret]([[%s]]) b" % U3)], self.c())
+        self.assertEqual((r.gate, r.body), ([(30, "Private page")], "T\n\na secret b\n"))
+        r = bp.render(1, "T", [node("a [secret]([[%s]]) b" % U3)], self.c(decisions={(1, 30): {"decision": "text"}}))
+        self.assertEqual((r.gate, r.body), ([], "T\n\na secret b\n"))
+
+    def test_image_and_md_links_untouched(self):
+        r = bp.render(1, "T", [node("![pic](https://x/y.png) [site](https://example.com)")], self.c())
+        self.assertEqual(r.body, "T\n\n![pic](https://x/y.png) [site](https://example.com)\n")
+
+
+class PagePosts(unittest.TestCase):
+    """A page tagged #BlygPost: title = page title, body = top-level blocks; playbook 'Execution log' skipped."""
+
+    def setUp(self):
+        self._saved = {k: getattr(bp, k) for k in ("q", "L", "new_child", "title_of")}
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(bp, k, v)
+        bp.PAGE_POSTS.clear()
+
+    def rows(self):
+        mk = lambda i, t, o, par, **kw: [dict({"db/id": i, "block/title": t, "block/order": o, "block/parent": {"db/id": par}}, **kw)]
+        return [mk(1, "Summary:", "a", 60), mk(2, "good", "a", 1), mk(3, "ai note", "b", 60, **{"block/tags": [{"db/id": bp.AI}]}),
+                mk(4, "Method:", "c", 60), mk(5, "step", "a", 4),
+                mk(6, "Execution log (each run is an #Operation)", "d", 60, **{"logseq.property/heading": 2}),
+                mk(7, "run 1", "a", 6)]
+
+    def test_page_post_render_skips_ai_and_execution_log(self):
+        bp.q = lambda s, i=None: self.rows()
+        tr, ents, titles, blocks = bp.trees({60: {"page": 60, "skip_heads": True, "is_page": True}})
+        r = bp.render(60, "Gochujang stew", tr[60], ctx(blocks=blocks))
+        self.assertEqual(r.body, "Gochujang stew\n\nSummary:\n\n- good\n\nMethod:\n\n- step\n")
+        tr, _, _, _ = bp.trees({60: {"page": 60, "skip_heads": False, "is_page": True}})
+        self.assertIn("run 1", bp.render(60, "Gochujang stew", tr[60], ctx()).body)
+
+    def test_page_post_props_and_notes(self):
+        log = []
+        fresh = importlib.util.module_from_spec(spec)      # other tests stub set_props/note_block on bp
+        spec.loader.exec_module(fresh)
+        fresh.L = lambda *a: log.append(a) or {}
+        fresh.new_child = lambda **kw: log.append(("child", kw.get("parent_page"), kw.get("parent_id"))) or 1
+        fresh.title_of = lambda b: "Gochujang stew"
+        fresh.PAGE_POSTS.add(60)
+        fresh.DRY = False
+        fresh.set_props(60, "{:x true}")
+        fresh.note_block(60, "Draft (Hermes)")
+        fresh.set_props(61, "{:x true}")
+        self.assertEqual(log[0][:3], ("upsert", "page", "--id"))
+        self.assertEqual(log[1], ("child", "Gochujang stew", None))
+        self.assertEqual(log[2][:3], ("upsert", "block", "--id"))
+
+    def test_ref_to_page_post_links_it(self):
+        c = ctx(posts={60: {"title": "Gochujang stew", "bid": "g" * 26}}, status={"g" * 26: "public"},
+                ents={U3: (60, "Gochujang stew")})
+        r = bp.render(1, "Index", [node("- [[%s]], mine" % U3), node("[stew]([[%s]])" % U3)], c)
+        self.assertEqual(r.body, "Index\n\n- [[%s | Gochujang stew]], mine\n\n[[%s | stew]]\n" % ("g" * 26, "g" * 26))
+
+
+class SafetyExclusions(unittest.TestCase):
+    """#NoBlyg, backstop, exclusion report, page posts default staged."""
+
+    def setUp(self):
+        self._q = bp.q
+        self._nb = bp.NOBLYG[0]
+        bp.NOBLYG[0] = 555
+
+    def tearDown(self):
+        bp.q = self._q
+        bp.NOBLYG[0] = self._nb
+
+    def tree(self, rows):
+        bp.q = lambda s, i=None: rows
+        return bp.trees({60: {"page": 60, "skip_heads": False}})
+
+    @staticmethod
+    def row(i, t, o, par, tags=()):
+        return [{"db/id": i, "block/title": t, "block/order": o, "block/parent": {"db/id": par},
+                 "block/tags": [{"db/id": x} for x in tags]}]
+
+    def test_noblyg_excludes_subtree_and_is_reported(self):
+        rows = [self.row(1, "keep", "a", 60), self.row(2, "private stuff", "b", 60, [555]), self.row(3, "child", "a", 2),
+                self.row(4, "ai", "c", 60, [bp.AI])]
+        tr, ents, titles, blocks = self.tree(rows)
+        r = bp.render(60, "T", tr[60], ctx(blocks=blocks))
+        self.assertEqual(r.body, "T\n\nkeep\n")
+        self.assertEqual(r.excluded, [(2, "private stuff", "#NoBlyg"), (4, "ai", "AI note")])
+        self.assertEqual(r.nblocks, 2)
+        rep = bp.excl_report(r)
+        self.assertIn("2 blocks rendered", rep)
+        self.assertIn("block 2 'private stuff' (#NoBlyg)", rep)
+        self.assertIn("block 4 'ai' (AI note)", rep)
+        self.assertNotIn("block 4", bp.excl_report(r, own=4))
+
+    def test_noblyg_inside_embedded_subtree(self):
+        rows = [self.row(1, "", "a", 60), self.row(2, "Section", "a", 900), self.row(3, "public line", "a", 2),
+                self.row(4, "secret line", "b", 2, [555])]
+        rows[0][0]["block/link"] = {"db/id": 2, "block/title": "Section"}
+        bp.q = lambda s, i=None: [[2, 901]] if "?b ?pg" in s else rows
+        tr, ents, titles, blocks = bp.trees({60: {"page": 60}})
+        r = bp.render(60, "T", tr[60], ctx(blocks=blocks))
+        self.assertEqual(r.body, "T\n\nSection\n\n- public line\n")
+        self.assertEqual([e[0] for e in r.excluded], [4])
+
+    def test_backstop(self):
+        rows = [self.row(1, "Draft (Hermes, Wed): note without tag", "a", 60), self.row(2, "DONE Reviewed (Hermes, x)", "b", 60),
+                self.row(3, "A Draft (Hermes is fine mid-sentence", "c", 60), self.row(4, "draft (hermes lowercase stays", "d", 60)]
+        tr, _, _, blocks = self.tree(rows)
+        r = bp.render(60, "T", tr[60], ctx(blocks=blocks))
+        self.assertEqual(r.body, "T\n\nA Draft (Hermes is fine mid-sentence\n\ndraft (hermes lowercase stays\n")
+        self.assertEqual([(e[0], e[2]) for e in r.excluded], [(1, "backstop"), (2, "backstop")])
+
+    def test_backstop_warns_once_and_fixes_ref_free(self):
+        said, log = [], []
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        fresh.say = lambda st, t: said.append(t)
+        fresh.L = lambda *a: log.append(a) or {}
+        fresh.q = lambda s, i=None: ("Draft (Hermes, x) see [[%s]]" % U1) if i == "[2]" else "Draft (Hermes, y)"
+        fresh.DRY = False
+        r = fresh.Render()
+        r.excluded = [(1, "Draft (Hermes, y)", "backstop"), (2, "Draft (Hermes, x) see", "backstop")]
+        st = {}
+        fresh.backstop(st, 9, r)
+        fresh.backstop(st, 9, r)
+        self.assertEqual(len(said), 2)
+        self.assertIn("I added the tag", said[0])
+        self.assertIn("Please add", said[1])
+        self.assertEqual([a[:4] for a in log], [("upsert", "block", "--id", "1")])
+
+    def test_page_posts_default_staged(self):
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+
+        def fq(s, i=None):
+            if "?b ?t ?u" in s:
+                return [[60, "Page post", 1], [70, "Block post", 1]]
+            if "[?b ...]" in s and ":block/name _" in s:
+                return [60]
+            return []
+        fresh.q = fq
+        ps = fresh.posts()
+        self.assertEqual((ps[60]["mode"], ps[70]["mode"]), ("staged", "manual"))
+        self.assertTrue(ps[60]["is_page"])
+
+    def test_staged_review_carries_exclusion_report(self):
+        """Page posts are staged by default (posts() above); the staged review lists exclusions + block count."""
+        t = Modes("run_one")
+        t.setUp()
+        rec, it = t.public_post()
+        t.run_one(5, "Title", [node("Para edited"), dict(node("hidden"), skip=True, excl="#NoBlyg", id=77)], mode="staged")
+        self.assertTrue(it["dirty"])
+        self.assertEqual(it["published"]["contentMd"], "Title\n\nPara\n")
+        rv = [s for s in t.said if "Staged changes" in s][-1]
+        self.assertIn("2 blocks rendered; excluded: block 77 'hidden' (#NoBlyg).", rv)
+
+
 class Backlinks(unittest.TestCase):
     def test_section_roundtrip_and_hash(self):
         body = "T\n\npara\n"
